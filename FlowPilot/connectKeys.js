@@ -38,12 +38,23 @@ function constantTimeEqualHex64(a, b) {
   return diff === 0;
 }
 
+const ISO_UTC_REGEX = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+
+function isValidIsoUtc(value) {
+  return typeof value === "string" && ISO_UTC_REGEX.test(value) && !Number.isNaN(Date.parse(value));
+}
+
 export function isValidKeyRecord(record) {
   if (!record || typeof record !== "object") return false;
   if (typeof record.id !== "string" || !record.id) return false;
+  if (typeof record.name !== "string" || !record.name.trim()) return false;
   if (!SUPPORTED_CLIENTS.includes(record.client)) return false;
   if (typeof record.keyHash !== "string" || !/^[0-9a-f]{64}$/i.test(record.keyHash)) return false;
   if (!Array.isArray(record.scopes) || !record.scopes.every((s) => ALL_SCOPES.includes(s))) return false;
+  if (!isValidIsoUtc(record.createdAt)) return false;
+  if (record.lastUsedAt !== null && !isValidIsoUtc(record.lastUsedAt)) return false;
+  if (record.revokedAt !== null && !isValidIsoUtc(record.revokedAt)) return false;
+  if (record.expiresAt !== null && record.expiresAt !== undefined && !isValidIsoUtc(record.expiresAt)) return false;
   return true;
 }
 

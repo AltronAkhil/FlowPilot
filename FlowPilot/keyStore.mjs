@@ -1,10 +1,14 @@
-// FlowPilot Phase 2D.1: Hardened Persistent Connect Key Storage (Node.js)
+// FlowPilot Phase 2D.2: Hardened Persistent Connect Key Storage (Node.js)
 // Stores only hashed key records and metadata on disk using atomic writes,
-// strict corruption/permission error handling, and an async mutex queue.
+// cross-process lockfiles, strict corruption/permission error handling, and
+// best-effort Windows user-only ACL restriction.
 
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import {
   generateConnectKey,
   verifyConnectKey,
@@ -13,6 +17,8 @@ import {
   touchConnectKey,
   isValidKeyRecord
 } from "./connectKeys.js";
+
+const execFileAsync = promisify(execFile);
 
 export class KeyStoreError extends Error {
   constructor(message, code, cause = null) {
@@ -31,11 +37,108 @@ export function getDefaultKeyStorePath() {
   return path.join(os.homedir(), ".flowpilot", "connect-keys.json");
 }
 
-export function createKeyStore(filePath = getDefaultKeyStorePath()) {
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+async function restrictWindowsAclBestEffort(targetPath) {
+  if (process.platform !== "win32") return false;
+  const username = process.env.USERNAME;
+  if (!username) return false;
+  try {
+    await execFileAsync("icacls", [
+      targetPath,
+      "/inheritance:r",
+      "/grant:r",
+      `${username}:(F)`
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function createKeyStore(
+  filePath = getDefaultKeyStorePath(),
+  { lockTimeoutMs = 5000, staleLockMs = 30000, pollIntervalMs = 25 } = {}
+) {
   let lockChain = Promise.resolve();
+  const lockPath = `${filePath}.lock`;
+
+  const acquireCrossProcessLock = async () => {
+    const dir = path.dirname(filePath);
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+
+    const token = crypto.randomUUID();
+    const deadline = Date.now() + lockTimeoutMs;
+
+    while (true) {
+      try {
+        const handle = await fs.open(lockPath, "wx", 0o600);
+        try {
+          await handle.writeFile(
+            JSON.stringify({ pid: process.pid, createdAt: Date.now(), token }),
+            "utf8"
+          );
+        } finally {
+          await handle.close();
+        }
+        return token;
+      } catch (err) {
+        if (err?.code !== "EEXIST") throw err;
+
+        // Check if existing lock is stale
+        try {
+          const raw = await fs.readFile(lockPath, "utf8");
+          const info = JSON.parse(raw);
+          const age = Date.now() - Number(info?.createdAt || 0);
+          const dead = info?.pid && !isProcessAlive(info.pid);
+          if (age > staleLockMs || dead) {
+            await fs.unlink(lockPath).catch(() => {});
+            continue;
+          }
+        } catch {
+          // Lock file may be mid-write or unreadable; wait and retry
+        }
+
+        if (Date.now() >= deadline) {
+          throw new KeyStoreError(
+            `Timed out waiting for key store lock at "${lockPath}".`,
+            "KEYSTORE_LOCK_TIMEOUT"
+          );
+        }
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
+      }
+    }
+  };
+
+  const releaseCrossProcessLock = async (token) => {
+    try {
+      const raw = await fs.readFile(lockPath, "utf8");
+      const info = JSON.parse(raw);
+      if (info?.token === token) {
+        await fs.unlink(lockPath).catch(() => {});
+      }
+    } catch {
+      // Lock already removed
+    }
+  };
 
   const withLock = (fn) => {
-    const next = lockChain.then(fn, fn);
+    const next = lockChain.then(async () => {
+      const token = await acquireCrossProcessLock();
+      try {
+        return await fn();
+      } finally {
+        await releaseCrossProcessLock(token);
+      }
+    });
     lockChain = next.catch(() => {});
     return next;
   };
@@ -90,12 +193,13 @@ export function createKeyStore(filePath = getDefaultKeyStorePath()) {
   const writeRecordsUnsafe = async (records) => {
     const dir = path.dirname(filePath);
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomUUID()}.tmp`;
     const payload = JSON.stringify({ version: 1, keys: records }, null, 2);
 
     try {
       await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
       await fs.rename(tmpPath, filePath);
+      await restrictWindowsAclBestEffort(filePath);
     } catch (err) {
       await fs.unlink(tmpPath).catch(() => {});
       if (err?.code === "EACCES" || err?.code === "EPERM") {

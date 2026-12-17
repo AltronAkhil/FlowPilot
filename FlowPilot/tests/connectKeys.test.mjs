@@ -203,3 +203,95 @@ test("concurrent key updates do not overwrite each other", async () => {
 
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
+
+test("two independent key-store instances access the same file safely", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-two-stores-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const storeA = createKeyStore(storePath);
+    const storeB = createKeyStore(storePath);
+
+    await Promise.all([
+      storeA.createKey({ name: "Store A1", client: "antigravity" }),
+      storeB.createKey({ name: "Store B1", client: "claude" }),
+      storeA.createKey({ name: "Store A2", client: "chatgpt" }),
+      storeB.createKey({ name: "Store B2", client: "gemini" })
+    ]);
+
+    const loaded = await storeA.load();
+    assert.equal(loaded.length, 4);
+
+    const files = await fs.readdir(tmpDir);
+    assert.equal(files.some((f) => f.endsWith(".tmp")), false);
+    assert.equal(files.some((f) => f.endsWith(".lock")), false);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("lock timeout throws KEYSTORE_LOCK_TIMEOUT when active lock is held", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-lock-timeout-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const lockPath = `${storePath}.lock`;
+    await fs.writeFile(
+      lockPath,
+      JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: "other-active-token" }),
+      "utf8"
+    );
+
+    const store = createKeyStore(storePath, { lockTimeoutMs: 120, staleLockMs: 30000, pollIntervalMs: 20 });
+    await assert.rejects(
+      () => store.load(),
+      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("stale lock recovery cleans up expired lock and succeeds", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-stale-lock-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const lockPath = `${storePath}.lock`;
+    await fs.writeFile(
+      lockPath,
+      JSON.stringify({ pid: process.pid, createdAt: Date.now() - 60000, token: "stale-token" }),
+      "utf8"
+    );
+
+    const store = createKeyStore(storePath, { lockTimeoutMs: 1000, staleLockMs: 1000, pollIntervalMs: 20 });
+    const { record } = await store.createKey({ name: "Recovered", client: "ollama" });
+    assert.equal(record.client, "ollama");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("invalid metadata fields in stored record throw KEYSTORE_CORRUPTED", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-bad-meta-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const badRecord = {
+      id: "123",
+      name: "Test",
+      client: "claude",
+      keyHash: "a".repeat(64),
+      scopes: ["inspect"],
+      createdAt: "not-a-timestamp",
+      lastUsedAt: null,
+      revokedAt: null,
+      expiresAt: null
+    };
+    await fs.writeFile(storePath, JSON.stringify({ version: 1, keys: [badRecord] }), "utf8");
+
+    const store = createKeyStore(storePath);
+    await assert.rejects(
+      () => store.load(),
+      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_CORRUPTED"
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
