@@ -269,6 +269,37 @@ async function inspectFlowSettings() {
   }
 }
 
+async function inspectModelDropdown() {
+  $("diagnosticOutput").textContent = "Inspecting open model dropdown…";
+  $("inspectModelBtn").disabled = true;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const tabUrl = tab?.url || "";
+    if (!tab?.id || !isFlowTabUrl(tabUrl)) {
+      throw new Error("Open a Google Flow project in the active tab, then inspect model again.");
+    }
+    const result = await chrome.tabs.sendMessage(tab.id, { type: "FLOWPILOT_INSPECT_MODEL_DROPDOWN" });
+    if (!result?.isFlow) throw new Error("The active page was not recognized as Google Flow.");
+
+    lastDiagnostics = JSON.stringify(result, null, 2);
+    const headerLines = [
+      `Page type: ${result.pageType || "unknown"}`,
+      `Selected mode: ${result.currentGenerationMode || "unknown"}`,
+      `Selected model: ${result.currentModel ?? "null"}`,
+      `Available models: ${result.availableModels?.length ? result.availableModels.join(", ") : "none (open model dropdown manually first)"}`
+    ];
+    $("diagnosticOutput").textContent = `${headerLines.join("\n")}\n\n${lastDiagnostics}`;
+    $("copyDiagnosticsBtn").disabled = false;
+    toast("Model dropdown inspection complete");
+  } catch (error) {
+    $("diagnosticOutput").textContent = error.message || String(error);
+    $("copyDiagnosticsBtn").disabled = true;
+    toast("Could not inspect model dropdown");
+  } finally {
+    $("inspectModelBtn").disabled = false;
+  }
+}
+
 function bindEvents() {
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => {
     document.querySelectorAll(".tab,.panel").forEach(el => el.classList.remove("active"));
@@ -299,6 +330,7 @@ function bindEvents() {
   $("saveSettingsBtn").addEventListener("click", saveSettings);
   $("inspectFlowBtn").addEventListener("click", inspectFlowPage);
   $("inspectSettingsBtn").addEventListener("click", inspectFlowSettings);
+  $("inspectModelBtn").addEventListener("click", inspectModelDropdown);
   $("copyDiagnosticsBtn").addEventListener("click", async () => {
     if (!lastDiagnostics) return;
     await navigator.clipboard.writeText(lastDiagnostics);

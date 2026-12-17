@@ -32,14 +32,28 @@
       Number(style.opacity) !== 0 && rect.width > 0 && rect.height > 0;
   };
 
-  const labelOf = (el) => [
+  const redactEmails = (value) =>
+    typeof value === "string"
+      ? value.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
+      : value;
+
+  const normalizeModeLabel = (label = "") => {
+    const cleaned = label.replace(/^(videocam|image|crop_free|chrome_extension)\s+/i, "").trim();
+    if (/\b(frames?|ingredients?)\b/i.test(cleaned)) return null;
+    const match = cleaned.match(/\b(image|video)\b/i);
+    if (!match) return null;
+    const word = match[1].toLowerCase();
+    return word === "video" ? "Video" : "Image";
+  };
+
+  const labelOf = (el) => redactEmails([
     el.getAttribute("aria-label"),
     el.getAttribute("placeholder"),
     el.getAttribute("data-placeholder"),
     el.getAttribute("title"),
     el.innerText,
     el.value
-  ].filter(Boolean).join(" ").replace(/\s+/g, " ").trim().slice(0, 180);
+  ].filter(Boolean).join(" ").replace(/\s+/g, " ").trim().slice(0, 180));
 
   const inspectPage = () => {
     const inputCandidates = [...document.querySelectorAll(
@@ -121,9 +135,9 @@
         ariaPressed === "true" ||
         Boolean(el.checked);
 
-      const text = (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 140);
-      const ariaLabel = el.getAttribute("aria-label") || "";
-      const title = el.getAttribute("title") || "";
+      const text = redactEmails((el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 140));
+      const ariaLabel = redactEmails(el.getAttribute("aria-label") || "");
+      const title = redactEmails(el.getAttribute("title") || "");
       const label = [ariaLabel, title, text].filter(Boolean)[0] || labelOf(el);
       const parentEl = el.parentElement;
       const radioGroup = el.closest('[role="radiogroup"]');
@@ -142,8 +156,8 @@
         ariaExpanded: el.getAttribute("aria-expanded") || "",
         disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
         parentRole: parentEl?.getAttribute("role") || "",
-        parentAriaLabel: parentEl?.getAttribute("aria-label") || "",
-        radioGroupLabel: radioGroup?.getAttribute("aria-label") || ""
+        parentAriaLabel: redactEmails(parentEl?.getAttribute("aria-label") || ""),
+        radioGroupLabel: redactEmails(radioGroup?.getAttribute("aria-label") || "")
       };
     };
 
@@ -201,7 +215,9 @@
     const countRegex = /(^x[1-9]\d*$|\b[1-9]\d*\s*(outputs?|images?|videos?|results?)\b)/i;
     const confirmRegex = /\b(apply|confirm|save|done|ok)\b/i;
 
-    const availableModes = uniqueLabels(allControls.filter((x) => exactModeRegex.test(x.label.trim())));
+    const availableModes = [...new Set(
+      allControls.map((x) => normalizeModeLabel(x.label)).filter(Boolean)
+    )];
     const availableModels = uniqueLabels(allControls.filter((x) => modelRegex.test(x.label)));
     const availableVideoModels = uniqueLabels(allControls.filter((x) => videoModelRegex.test(x.label)));
     const aspectRatios = uniqueLabels(allControls.filter((x) => aspectRegex.test(x.label)));
@@ -223,18 +239,18 @@
     // 4. Model-name fallback
     // 5. "unknown"
     const selectedModeRadio = visibleRadioOptions.find(
-      (x) => x.selected && exactModeRegex.test(x.label.trim())
+      (x) => x.selected && normalizeModeLabel(x.label)
     );
     const selectedModeTab = selectedTabs.find(
-      (x) => exactModeRegex.test(x.label.trim())
+      (x) => normalizeModeLabel(x.label)
     );
     const selectedModelItem = selectedSettings.find((x) => modelRegex.test(x.label));
 
     let currentGenerationMode = "unknown";
     if (selectedModeRadio) {
-      currentGenerationMode = selectedModeRadio.label.trim().toLowerCase();
+      currentGenerationMode = normalizeModeLabel(selectedModeRadio.label).toLowerCase();
     } else if (selectedModeTab) {
-      currentGenerationMode = selectedModeTab.label.trim().toLowerCase();
+      currentGenerationMode = normalizeModeLabel(selectedModeTab.label).toLowerCase();
     } else if (/\bvideo\b/i.test(triggerText)) {
       currentGenerationMode = "video";
     } else if (/\bimage\b/i.test(triggerText)) {
@@ -306,6 +322,38 @@
     };
   };
 
+  const inspectModelDropdown = () => {
+    const settings = inspectSettings();
+    const modelCandidates = [
+      ...settings.visibleListboxOptions,
+      ...settings.visibleMenuItems,
+      ...settings.visibleRadioOptions,
+      ...settings.visibleButtons
+    ].filter((x) => /\b(veo|imagen|nano banana|gemini|fast|quality|standard|pro|ultra)\b/i.test(x.label));
+
+    const seenLabels = new Set();
+    const visibleModelOptions = [];
+    for (const item of modelCandidates) {
+      if (seenLabels.has(item.label)) continue;
+      seenLabels.add(item.label);
+      visibleModelOptions.push(item);
+    }
+
+    const selectedModel = visibleModelOptions.find((x) => x.selected)?.label || settings.currentModel || null;
+
+    return {
+      isFlow: settings.isFlow,
+      pageType: settings.pageType,
+      url: settings.url,
+      inspectedAt: new Date().toISOString(),
+      currentGenerationMode: settings.currentGenerationMode,
+      currentModel: selectedModel,
+      availableModels: visibleModelOptions.map((x) => x.label),
+      visibleModelOptions,
+      visibleDialogsAndPopovers: settings.visibleDialogsAndPopovers
+    };
+  };
+
   chrome.runtime.sendMessage({
     type: "FLOW_PAGE_STATUS",
     detected: isFlowUrl(),
@@ -321,6 +369,10 @@
       sendResponse(inspectSettings());
       return;
     }
+    if (message?.type === "FLOWPILOT_INSPECT_MODEL_DROPDOWN") {
+      sendResponse(inspectModelDropdown());
+      return;
+    }
     if (message?.type === "FLOWPILOT_PING_PAGE") {
       sendResponse({ ok: true, isFlow: isFlowUrl(), pageType: getPageType(), url: location.href, title: document.title });
     }
@@ -332,7 +384,39 @@
   const notifyUrlChange = () => {
     if (location.href === lastUrl) return;
     lastUrl = location.href;
-    chrome.runtime.sendMessage({
+    const inspectModelDropdown = () => {
+    const settings = inspectSettings();
+    const modelCandidates = [
+      ...settings.visibleListboxOptions,
+      ...settings.visibleMenuItems,
+      ...settings.visibleRadioOptions,
+      ...settings.visibleButtons
+    ].filter((x) => /\b(veo|imagen|nano banana|gemini|fast|quality|standard|pro|ultra)\b/i.test(x.label));
+
+    const seenLabels = new Set();
+    const visibleModelOptions = [];
+    for (const item of modelCandidates) {
+      if (seenLabels.has(item.label)) continue;
+      seenLabels.add(item.label);
+      visibleModelOptions.push(item);
+    }
+
+    const selectedModel = visibleModelOptions.find((x) => x.selected)?.label || settings.currentModel || null;
+
+    return {
+      isFlow: settings.isFlow,
+      pageType: settings.pageType,
+      url: settings.url,
+      inspectedAt: new Date().toISOString(),
+      currentGenerationMode: settings.currentGenerationMode,
+      currentModel: selectedModel,
+      availableModels: visibleModelOptions.map((x) => x.label),
+      visibleModelOptions,
+      visibleDialogsAndPopovers: settings.visibleDialogsAndPopovers
+    };
+  };
+
+  chrome.runtime.sendMessage({
       type: "FLOW_PAGE_STATUS",
       detected: isFlowUrl(),
       pageType: getPageType(),
