@@ -141,12 +141,18 @@ async function saveSettings() {
   await persist(); toast("Settings saved");
 }
 
+function isFlowTabUrl(url = "") {
+  return (
+    url === "https://flow.google.com/" ||
+    url.startsWith("https://flow.google.com/project/") ||
+    url.startsWith("https://labs.google/fx/tools/flow")
+  );
+}
+
 async function checkFlow() {
-  const status = await chrome.storage.session.get("flowPageStatus");
   const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   const tab = active[0];
-  const detected = Boolean(status.flowPageStatus?.detected) &&
-    tab?.url?.startsWith("https://labs.google/fx/tools/flow");
+  const detected = isFlowTabUrl(tab?.url || "");
   $("flowStatus").textContent = detected ? "Google Flow detected in this tab" : "Open Google Flow to connect";
   $("flowDot").classList.toggle("online", detected);
 }
@@ -159,11 +165,8 @@ async function inspectFlowPage() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     const tabUrl = tab?.url || "";
-    const isFlowUrl =
-      tabUrl.startsWith("https://flow.google.com/") ||
-      tabUrl.startsWith("https://labs.google/fx/tools/flow");
-    if (!tab?.id || !isFlowUrl) {
-      throw new Error("Open a Google Flow project in the active tab, then inspect again.");
+    if (!tab?.id || !isFlowTabUrl(tabUrl)) {
+      throw new Error("Open a Google Flow page (flow.google.com or labs.google/fx/tools/flow) in the active tab, then inspect again.");
     }
     const result = await chrome.tabs.sendMessage(tab.id, { type: "FLOWPILOT_INSPECT" });
     if (!result?.isFlow) throw new Error("The active page was not recognized as Google Flow.");
@@ -195,35 +198,59 @@ async function inspectFlowSettings() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
     const tabUrl = tab?.url || "";
-    const isFlowUrl =
-      tabUrl.startsWith("https://flow.google.com/") ||
-      tabUrl.startsWith("https://labs.google/fx/tools/flow");
-    if (!tab?.id || !isFlowUrl) {
-      throw new Error("Open a Google Flow project in the active tab, then inspect again.");
+    if (!tab?.id || !isFlowTabUrl(tabUrl)) {
+      throw new Error("Open a Google Flow page (flow.google.com or labs.google/fx/tools/flow) in the active tab, then inspect again.");
     }
     const result = await chrome.tabs.sendMessage(tab.id, { type: "FLOWPILOT_INSPECT_SETTINGS" });
     if (!result?.isFlow) throw new Error("The active page was not recognized as Google Flow.");
+
+    const hasOpenSettings =
+      result.visibleTabs?.length > 0 ||
+      result.visibleMenuItems?.length > 0 ||
+      result.visibleRadioOptions?.length > 0 ||
+      result.visibleListboxOptions?.length > 0 ||
+      result.visibleDialogsAndPopovers?.length > 0;
+
     const summary = {
       pageType: result.pageType,
       currentGenerationMode: result.currentGenerationMode,
       currentModel: result.currentModel,
       availableModes: result.availableModes,
       availableModels: result.availableModels,
+      availableVideoModels: result.availableVideoModels,
       aspectRatios: result.aspectRatios,
       durationOptions: result.durationOptions,
       outputCountOptions: result.outputCountOptions,
       selectedSettings: result.selectedSettings,
+      visibleTabs: result.visibleTabs,
+      selectedTabs: result.selectedTabs,
+      visibleButtons: result.visibleButtons,
       visibleMenuItems: result.visibleMenuItems,
+      visibleRadioOptions: result.visibleRadioOptions,
+      visibleListboxOptions: result.visibleListboxOptions,
+      visibleDialogsAndPopovers: result.visibleDialogsAndPopovers,
       settingsTrigger: result.settingsTrigger,
       settingsTriggerParents: result.settingsTriggerParents,
       confirmationRequired: result.confirmationRequired
     };
     lastDiagnostics = JSON.stringify(summary, null, 2);
-    $("diagnosticOutput").textContent =
-      `Mode: ${result.currentGenerationMode || "unknown"} | Model: ${result.currentModel || "unknown"} | Visible items: ${result.visibleMenuItems.length}\n\n` +
-      lastDiagnostics;
+
+    const headerLines = [
+      `Page type: ${result.pageType || "unknown"}`,
+      `Selected mode: ${result.currentGenerationMode || "unknown"}`,
+      `Selected model: ${result.currentModel || "none"}`,
+      `Video models: ${result.availableVideoModels?.length ? result.availableVideoModels.join(", ") : "none"}`,
+      `Durations: ${result.durationOptions?.length ? result.durationOptions.join(", ") : "none"}`,
+      `Aspect ratios: ${result.aspectRatios?.length ? result.aspectRatios.join(", ") : "none"}`,
+      `Output counts: ${result.outputCountOptions?.length ? result.outputCountOptions.join(", ") : "none"}`
+    ];
+    if (!hasOpenSettings) {
+      headerLines.push("Note: Settings menu appears closed. Open the Settings trigger manually in Flow, then click Inspect settings.");
+    }
+
+    $("diagnosticOutput").textContent = `${headerLines.join("\n")}\n\n${lastDiagnostics}`;
     $("copyDiagnosticsBtn").disabled = false;
-    toast("Flow settings inspection complete");
+    toast(hasOpenSettings ? "Flow settings inspection complete" : "Settings menu appears closed");
   } catch (error) {
     $("diagnosticOutput").textContent = error.message || String(error);
     $("copyDiagnosticsBtn").disabled = true;
