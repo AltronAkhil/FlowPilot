@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>FlowPilot</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">F</div>
+        <div><strong>FlowPilot</strong><small>FLOW WORKSPACE</small></div>
+      </div>
+      <span class="version">v0.1.0</span>
+    </header>
+
+    <section class="welcome">
+      <div class="eyebrow">YOUR VIDEO WORKSPACE</div>
+      <h1>Make every scene<br><span>count.</span></h1>
+      <p>Organize prompts, plan scenes and prepare repeatable Google Flow workflows.</p>
+      <div class="connection">
+        <span class="status-dot" id="flowDot"></span>
+        <span id="flowStatus">Checking Google Flow…</span>
+        <a href="https://labs.google/fx/tools/flow" target="_blank" rel="noreferrer">Open Flow ↗</a>
+      </div>
+    </section>
+
+    <nav class="tabs" aria-label="Workspace sections">
+      <button class="tab active" data-tab="scenes">Scenes</button>
+      <button class="tab" data-tab="prompts">Prompt library</button>
+      <button class="tab" data-tab="settings">Settings</button>
+    </nav>
+
+    <main>
+      <section class="panel active" id="panel-scenes">
+        <div class="section-heading">
+          <div><h2>Scene queue</h2><p id="projectSummary">No project selected</p></div>
+          <button class="button subtle" id="newProjectBtn">＋ Project</button>
+        </div>
+        <div class="project-select-wrap">
+          <label for="projectSelect">ACTIVE PROJECT</label>
+          <select id="projectSelect"><option value="">Create a project to begin</option></select>
+        </div>
+        <div class="queue-toolbar">
+          <strong id="sceneCount">0 scenes</strong>
+          <button class="text-button" id="addSceneBtn">＋ Add scene</button>
+        </div>
+        <div id="sceneList" class="scene-list">
+          <div class="empty-state"><div class="empty-icon">▤</div><strong>Your scene queue is empty</strong><p>Create a project, then add your first scene prompt.</p></div>
+        </div>
+        <div class="queue-footer">
+          <button class="button primary full" id="prepareBtn">Prepare workflow <span>→</span></button>
+          <div class="diagnostic-box">
+            <div class="diagnostic-head">
+              <div><strong>Flow page inspection</strong><p>Identify the live prompt field and generation controls.</p></div>
+              <button class="button subtle" id="inspectFlowBtn">Inspect page</button>
+            </div>
+            <pre id="diagnosticOutput" class="diagnostic-output">No inspection run yet.</pre>
+            <button class="text-button" id="copyDiagnosticsBtn" disabled>Copy diagnostics</button>
+          </div>
+          <p class="microcopy">Phase 2A safely maps the live Flow interface before enabling generation clicks. It does not submit prompts or spend credits.</p>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-prompts">
+        <div class="section-heading"><div><h2>Prompt library</h2><p>Reusable style and scene prompts</p></div></div>
+        <div class="field"><label for="promptName">PROMPT NAME</label><input id="promptName" placeholder="e.g. Cinematic stickman style"></div>
+        <div class="field"><label for="promptText">PROMPT TEXT</label><textarea id="promptText" rows="5" placeholder="Write a reusable prompt…"></textarea></div>
+        <button class="button primary full" id="savePromptBtn">Save prompt</button>
+        <div class="divider"></div>
+        <div id="promptList" class="prompt-list"></div>
+      </section>
+
+      <section class="panel" id="panel-settings">
+        <div class="section-heading"><div><h2>Settings</h2><p>FlowPilot workspace preferences</p></div></div>
+        <div class="setting-row"><div><strong>Automation mode</strong><p>Target mode for later phases</p></div><select id="automationMode"><option value="full">Full automation</option><option value="semi">Semi-automatic</option><option value="manual">Manual assisted</option></select></div>
+        <div class="setting-row"><div><strong>Generation interval</strong><p>Minimum pause between scene actions</p></div><select id="interval"><option value="8">8 seconds</option><option value="12">12 seconds</option><option value="20">20 seconds</option><option value="30">30 seconds</option></select></div>
+        <div class="setting-row"><div><strong>Review before generation</strong><p>Keep a confirmation checkpoint</p></div><input type="checkbox" id="reviewBeforeGenerate"></div>
+        <div class="setting-row"><div><strong>Auto-download</strong><p>Save completed videos when supported</p></div><input type="checkbox" id="autoDownload"></div>
+        <div class="field"><label for="downloadFolder">DOWNLOAD SUBFOLDER</label><input id="downloadFolder" placeholder="FlowPilot"></div>
+        <button class="button primary full" id="saveSettingsBtn">Save settings</button>
+        <p class="microcopy">FlowPilot will not bypass Google sign-in, CAPTCHAs, quotas or other access controls.</p>
+      </section>
+    </main>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  </div>
+  <script src="sidepanel.js"></script>
+</body>
+</html>

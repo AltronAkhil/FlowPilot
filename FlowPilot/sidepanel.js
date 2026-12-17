@@ -1,0 +1,242 @@
+const $ = (id) => document.getElementById(id);
+const state = { projects: [], prompts: [], activeProjectId: null, settings: {} };
+
+const uid = () => crypto.randomUUID();
+const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, c => ({
+  "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+}[c]));
+
+function toast(message) {
+  $("toast").textContent = message;
+  $("toast").classList.add("show");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => $("toast").classList.remove("show"), 2400);
+}
+
+function activeProject() {
+  return state.projects.find(p => p.id === state.activeProjectId) || null;
+}
+
+async function persist() {
+  await chrome.storage.local.set({
+    projects: state.projects,
+    prompts: state.prompts,
+    activeProjectId: state.activeProjectId,
+    settings: state.settings
+  });
+}
+
+function renderProjects() {
+  const select = $("projectSelect");
+  select.innerHTML = state.projects.length
+    ? state.projects.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join("")
+    : '<option value="">Create a project to begin</option>';
+  select.value = state.activeProjectId || "";
+  renderScenes();
+}
+
+function renderScenes() {
+  const project = activeProject();
+  $("projectSummary").textContent = project ? project.name : "No project selected";
+  const scenes = project?.scenes || [];
+  $("sceneCount").textContent = `${scenes.length} scene${scenes.length === 1 ? "" : "s"}`;
+  $("sceneList").innerHTML = scenes.length ? scenes.map((s, i) => `
+    <article class="scene-card">
+      <div class="scene-top">
+        <span class="scene-number">${String(i + 1).padStart(2,"0")}</span>
+        <span class="scene-title">${escapeHtml(s.title)}</span>
+        <span class="scene-actions">
+          <button class="icon-button" data-edit="${escapeHtml(s.id)}" title="Edit scene">✎</button>
+          <button class="icon-button" data-delete="${escapeHtml(s.id)}" title="Delete scene">×</button>
+        </span>
+      </div>
+      <p class="scene-prompt">${escapeHtml(s.prompt)}</p>
+    </article>`).join("") : `
+      <div class="empty-state"><div class="empty-icon">▤</div><strong>Your scene queue is empty</strong><p>Create a project, then add your first scene prompt.</p></div>`;
+  $("addSceneBtn").disabled = !project;
+}
+
+async function createProject() {
+  const name = prompt("Project name:");
+  if (!name?.trim()) return;
+  const project = { id: uid(), name: name.trim(), createdAt: Date.now(), scenes: [] };
+  state.projects.push(project);
+  state.activeProjectId = project.id;
+  await persist(); renderProjects(); toast("Project created");
+}
+
+async function addScene() {
+  const project = activeProject();
+  if (!project) return toast("Create or select a project first");
+  const title = prompt("Scene title:", `Scene ${project.scenes.length + 1}`);
+  if (!title?.trim()) return;
+  const promptText = prompt("Paste the Google Flow prompt for this scene:");
+  if (!promptText?.trim()) return;
+  project.scenes.push({ id: uid(), title: title.trim(), prompt: promptText.trim(), status: "queued", createdAt: Date.now() });
+  await persist(); renderScenes(); toast("Scene added to queue");
+}
+
+async function editScene(id) {
+  const scene = activeProject()?.scenes.find(s => s.id === id);
+  if (!scene) return;
+  const title = prompt("Scene title:", scene.title);
+  if (title === null) return;
+  const promptText = prompt("Scene prompt:", scene.prompt);
+  if (promptText === null) return;
+  scene.title = title.trim() || scene.title;
+  scene.prompt = promptText.trim();
+  await persist(); renderScenes(); toast("Scene updated");
+}
+
+async function deleteScene(id) {
+  const project = activeProject();
+  if (!project || !confirm("Delete this scene?")) return;
+  project.scenes = project.scenes.filter(s => s.id !== id);
+  await persist(); renderScenes(); toast("Scene deleted");
+}
+
+function renderPrompts() {
+  $("promptList").innerHTML = state.prompts.length ? state.prompts.map(p => `
+    <article class="prompt-card"><strong>${escapeHtml(p.name)}</strong><p>${escapeHtml(p.text)}</p>
+    <div style="text-align:right;margin-top:8px"><button class="text-button" data-use-prompt="${escapeHtml(p.id)}">Add to active project →</button>
+    <button class="text-button" data-delete-prompt="${escapeHtml(p.id)}">Delete</button></div></article>`).join("") :
+    '<div class="empty-state"><strong>No saved prompts yet</strong><p>Save a style prompt to reuse it across projects.</p></div>';
+}
+
+async function savePrompt() {
+  const name = $("promptName").value.trim();
+  const text = $("promptText").value.trim();
+  if (!name || !text) return toast("Enter a name and prompt text");
+  state.prompts.unshift({ id: uid(), name, text, createdAt: Date.now() });
+  $("promptName").value = ""; $("promptText").value = "";
+  await persist(); renderPrompts(); toast("Prompt saved");
+}
+
+async function usePrompt(id) {
+  const saved = state.prompts.find(p => p.id === id);
+  const project = activeProject();
+  if (!saved) return;
+  if (!project) return toast("Create a project first");
+  project.scenes.push({ id: uid(), title: saved.name, prompt: saved.text, status: "queued", createdAt: Date.now() });
+  await persist(); renderScenes(); document.querySelector('[data-tab="scenes"]').click(); toast("Prompt added as a scene");
+}
+
+async function loadSettings() {
+  $("automationMode").value = state.settings.automationMode || "full";
+  $("interval").value = String(state.settings.generationIntervalSeconds || 8);
+  $("reviewBeforeGenerate").checked = state.settings.requireReviewBeforeGenerate !== false;
+  $("autoDownload").checked = Boolean(state.settings.autoDownload);
+  $("downloadFolder").value = state.settings.downloadFolder || "FlowPilot";
+}
+
+async function saveSettings() {
+  state.settings = {
+    ...state.settings,
+    automationMode: $("automationMode").value,
+    generationIntervalSeconds: Number($("interval").value),
+    requireReviewBeforeGenerate: $("reviewBeforeGenerate").checked,
+    autoDownload: $("autoDownload").checked,
+    downloadFolder: $("downloadFolder").value.trim() || "FlowPilot"
+  };
+  await persist(); toast("Settings saved");
+}
+
+async function checkFlow() {
+  const status = await chrome.storage.session.get("flowPageStatus");
+  const active = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const tab = active[0];
+  const detected = Boolean(status.flowPageStatus?.detected) &&
+    tab?.url?.startsWith("https://labs.google/fx/tools/flow");
+  $("flowStatus").textContent = detected ? "Google Flow detected in this tab" : "Open Google Flow to connect";
+  $("flowDot").classList.toggle("online", detected);
+}
+
+let lastDiagnostics = "";
+
+async function inspectFlowPage() {
+  $("diagnosticOutput").textContent = "Inspecting the active tab…";
+  $("inspectFlowBtn").disabled = true;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const tabUrl = tab?.url || "";
+    const isFlowUrl =
+      tabUrl.startsWith("https://flow.google.com/") ||
+      tabUrl.startsWith("https://labs.google/fx/tools/flow");
+    if (!tab?.id || !isFlowUrl) {
+      throw new Error("Open a Google Flow project in the active tab, then inspect again.");
+    }
+    const result = await chrome.tabs.sendMessage(tab.id, { type: "FLOWPILOT_INSPECT" });
+    if (!result?.isFlow) throw new Error("The active page was not recognized as Google Flow.");
+    const summary = {
+      page: result.title,
+      url: result.url,
+      inspectedAt: result.inspectedAt,
+      visiblePromptCandidates: result.inputs,
+      visibleButtons: result.buttons
+    };
+    lastDiagnostics = JSON.stringify(summary, null, 2);
+    $("diagnosticOutput").textContent =
+      `Found ${result.inputs.length} visible input candidate(s) and ${result.buttons.length} visible button(s).\\n\\n` +
+      lastDiagnostics;
+    $("copyDiagnosticsBtn").disabled = false;
+    toast("Flow page inspection complete");
+  } catch (error) {
+    $("diagnosticOutput").textContent = error.message || String(error);
+    $("copyDiagnosticsBtn").disabled = true;
+    toast("Could not inspect Flow page");
+  } finally {
+    $("inspectFlowBtn").disabled = false;
+  }
+}
+
+function bindEvents() {
+  document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => {
+    document.querySelectorAll(".tab,.panel").forEach(el => el.classList.remove("active"));
+    tab.classList.add("active");
+    $(`panel-${tab.dataset.tab}`).classList.add("active");
+  }));
+  $("newProjectBtn").addEventListener("click", createProject);
+  $("addSceneBtn").addEventListener("click", addScene);
+  $("projectSelect").addEventListener("change", async e => {
+    state.activeProjectId = e.target.value || null; await persist(); renderScenes();
+  });
+  $("sceneList").addEventListener("click", e => {
+    const edit = e.target.closest("[data-edit]")?.dataset.edit;
+    const del = e.target.closest("[data-delete]")?.dataset.delete;
+    if (edit) editScene(edit);
+    if (del) deleteScene(del);
+  });
+  $("savePromptBtn").addEventListener("click", savePrompt);
+  $("promptList").addEventListener("click", e => {
+    const use = e.target.closest("[data-use-prompt]")?.dataset.usePrompt;
+    const del = e.target.closest("[data-delete-prompt]")?.dataset.deletePrompt;
+    if (use) usePrompt(use);
+    if (del) {
+      state.prompts = state.prompts.filter(p => p.id !== del);
+      persist().then(renderPrompts);
+    }
+  });
+  $("saveSettingsBtn").addEventListener("click", saveSettings);
+  $("inspectFlowBtn").addEventListener("click", inspectFlowPage);
+  $("copyDiagnosticsBtn").addEventListener("click", async () => {
+    if (!lastDiagnostics) return;
+    await navigator.clipboard.writeText(lastDiagnostics);
+    toast("Diagnostics copied");
+  });
+  $("prepareBtn").addEventListener("click", () => {
+    const p = activeProject();
+    if (!p?.scenes.length) return toast("Add at least one scene first");
+    toast(`${p.scenes.length} scenes ready. Generation controls arrive in Phase 2.`);
+  });
+}
+
+async function init() {
+  const data = await chrome.storage.local.get(["projects","prompts","activeProjectId","settings"]);
+  state.projects = Array.isArray(data.projects) ? data.projects : [];
+  state.prompts = Array.isArray(data.prompts) ? data.prompts : [];
+  state.activeProjectId = data.activeProjectId || state.projects[0]?.id || null;
+  state.settings = data.settings || { automationMode: "full", generationIntervalSeconds: 8, requireReviewBeforeGenerate: true, autoDownload: false, downloadFolder: "FlowPilot" };
+  bindEvents(); renderProjects(); renderPrompts(); await loadSettings(); await checkFlow();
+  setInterval(checkFlow, 3000);
+}
+init().catch(err => { console.error(err); toast("FlowPilot could not initialize"); });
