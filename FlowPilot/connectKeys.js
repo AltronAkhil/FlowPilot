@@ -1,9 +1,10 @@
-// FlowPilot Phase 2D (Stage B): Connect Key Management
+// FlowPilot Phase 2D (Hardened): Connect Key Management
 // Generates, hashes, verifies, revokes, and regenerates per-client Connect Keys.
 // Uses Web Crypto API (compatible with Chrome MV3 and Node 20+).
 
 export const KEY_PREFIX = "fp_live_";
-export const DEFAULT_SCOPES = Object.freeze(["inspect", "prompt", "generate", "download"]);
+export const ALL_SCOPES = Object.freeze(["inspect", "prompt", "generate", "download"]);
+export const DEFAULT_SCOPES = Object.freeze(["inspect"]);
 export const SUPPORTED_CLIENTS = Object.freeze([
   "antigravity",
   "claude",
@@ -27,37 +28,62 @@ function toHex(buffer) {
     .join("");
 }
 
-function constantTimeEqual(a, b) {
-  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
-    return false;
-  }
+function constantTimeEqualHex64(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  if (a.length !== 64 || b.length !== 64) return false;
   let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
+  for (let i = 0; i < 64; i += 1) {
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
 }
 
+export function isValidKeyRecord(record) {
+  if (!record || typeof record !== "object") return false;
+  if (typeof record.id !== "string" || !record.id) return false;
+  if (!SUPPORTED_CLIENTS.includes(record.client)) return false;
+  if (typeof record.keyHash !== "string" || !/^[0-9a-f]{64}$/i.test(record.keyHash)) return false;
+  if (!Array.isArray(record.scopes) || !record.scopes.every((s) => ALL_SCOPES.includes(s))) return false;
+  return true;
+}
+
 export async function hashConnectKey(plaintextKey) {
+  if (typeof plaintextKey !== "string" || !plaintextKey) {
+    throw new TypeError("plaintextKey must be a non-empty string.");
+  }
   const encoded = new TextEncoder().encode(plaintextKey);
   const digest = await crypto.subtle.digest("SHA-256", encoded);
   return toHex(digest);
 }
 
 /**
- * Generate a new Connect Key.
+ * Generate a new Connect Key with least-privilege default scope (["inspect"]).
  * Returns { record, plaintextKey } — plaintextKey is shown once and never stored in record.
  */
 export async function generateConnectKey({
   name = "External AI Client",
   client = "custom",
-  scopes = DEFAULT_SCOPES
+  scopes = DEFAULT_SCOPES,
+  expiresAt = null
 } = {}) {
-  const normalizedClient = SUPPORTED_CLIENTS.includes(client) ? client : "custom";
-  const normalizedScopes = Array.isArray(scopes)
-    ? [...new Set(scopes.filter((s) => DEFAULT_SCOPES.includes(s)))]
-    : [...DEFAULT_SCOPES];
+  if (typeof client !== "string" || !SUPPORTED_CLIENTS.includes(client)) {
+    throw new RangeError(`Unsupported client "${client}". Expected one of: ${SUPPORTED_CLIENTS.join(", ")}`);
+  }
+  if (!Array.isArray(scopes)) {
+    throw new TypeError("scopes must be an array.");
+  }
+  for (const scope of scopes) {
+    if (typeof scope !== "string" || !ALL_SCOPES.includes(scope)) {
+      throw new RangeError(`Unsupported scope "${scope}". Expected one of: ${ALL_SCOPES.join(", ")}`);
+    }
+  }
+  if (expiresAt !== null) {
+    if (typeof expiresAt !== "string" || Number.isNaN(Date.parse(expiresAt))) {
+      throw new TypeError("expiresAt must be null or a valid ISO timestamp string.");
+    }
+  }
 
+  const normalizedScopes = [...new Set(scopes)];
   const randomBytes = new Uint8Array(32);
   crypto.getRandomValues(randomBytes);
   const plaintextKey = `${KEY_PREFIX}${toBase64Url(randomBytes)}`;
@@ -66,14 +92,15 @@ export async function generateConnectKey({
 
   const record = {
     id: crypto.randomUUID(),
-    name: String(name || "External AI Client").trim().slice(0, 80),
-    client: normalizedClient,
+    name: String(name || "External AI Client").trim().slice(0, 80) || "External AI Client",
+    client,
     keyPrefix,
     keyHash,
     scopes: normalizedScopes,
     createdAt: new Date().toISOString(),
     lastUsedAt: null,
-    revokedAt: null
+    revokedAt: null,
+    expiresAt
   };
 
   return { record, plaintextKey };
@@ -81,18 +108,29 @@ export async function generateConnectKey({
 
 /**
  * Verify a plaintext Connect Key against stored records.
+ * Rejects malformed records, revoked keys, expired keys, and insufficient scopes.
  */
 export async function verifyConnectKey(plaintextKey, records = [], requiredScope = null) {
-  if (typeof plaintextKey !== "string" || !plaintextKey.startsWith(KEY_PREFIX)) {
+  if (typeof plaintextKey !== "string" || !plaintextKey.startsWith(KEY_PREFIX) || plaintextKey.length < KEY_PREFIX.length + 16) {
     return { valid: false, reason: "invalid_format", record: null };
   }
+  if (!Array.isArray(records)) {
+    return { valid: false, reason: "invalid_records", record: null };
+  }
+  if (requiredScope !== null && (typeof requiredScope !== "string" || !ALL_SCOPES.includes(requiredScope))) {
+    return { valid: false, reason: "invalid_scope", record: null };
+  }
+
   const candidateHash = await hashConnectKey(plaintextKey);
-  const match = records.find((r) => constantTimeEqual(r.keyHash, candidateHash));
+  const match = records.find((r) => isValidKeyRecord(r) && constantTimeEqualHex64(r.keyHash, candidateHash));
   if (!match) {
     return { valid: false, reason: "not_found", record: null };
   }
   if (match.revokedAt) {
     return { valid: false, reason: "revoked", record: match };
+  }
+  if (match.expiresAt && Date.parse(match.expiresAt) <= Date.now()) {
+    return { valid: false, reason: "expired", record: match };
   }
   if (requiredScope && !match.scopes.includes(requiredScope)) {
     return { valid: false, reason: "insufficient_scope", record: match };
@@ -101,17 +139,22 @@ export async function verifyConnectKey(plaintextKey, records = [], requiredScope
 }
 
 export function revokeConnectKey(records = [], id) {
+  if (!Array.isArray(records) || typeof id !== "string" || !id) return [];
   const now = new Date().toISOString();
-  return records.map((r) => (r.id === id && !r.revokedAt ? { ...r, revokedAt: now } : r));
+  return records.map((r) => (r?.id === id && !r.revokedAt ? { ...r, revokedAt: now } : r));
 }
 
 export function touchConnectKey(records = [], id) {
+  if (!Array.isArray(records) || typeof id !== "string" || !id) return [];
   const now = new Date().toISOString();
-  return records.map((r) => (r.id === id ? { ...r, lastUsedAt: now } : r));
+  return records.map((r) => (r?.id === id ? { ...r, lastUsedAt: now } : r));
 }
 
 export async function regenerateConnectKey(records = [], id) {
-  const existing = records.find((r) => r.id === id);
+  if (!Array.isArray(records) || typeof id !== "string" || !id) {
+    throw new TypeError("records must be an array and id must be a non-empty string.");
+  }
+  const existing = records.find((r) => isValidKeyRecord(r) && r.id === id);
   if (!existing) {
     throw new Error(`Connect Key "${id}" not found.`);
   }
@@ -119,7 +162,8 @@ export async function regenerateConnectKey(records = [], id) {
   const { record, plaintextKey } = await generateConnectKey({
     name: existing.name,
     client: existing.client,
-    scopes: existing.scopes
+    scopes: existing.scopes,
+    expiresAt: existing.expiresAt ?? null
   });
   return {
     records: [record, ...updated],
