@@ -162,3 +162,53 @@ test("rate limiting returns 429 when threshold is exceeded", async () => {
     assert.equal((await fetch(`${baseUrl}/health`)).status, 429);
   });
 });
+
+test("enforces 413 payload limit, 404 unknown route, stale capabilities, and 500 without leaking secrets", async () => {
+  const flowProvider = {
+    getStatus: async () => {
+      throw new Error("C:\\secret\\path\\leak stack trace");
+    },
+    getCapabilities: async () => ({
+      available: true,
+      stale: true,
+      inspectedAt: "2026-12-17T10:00:00.000Z",
+      capabilities: null
+    })
+  };
+
+  await withTestApi({ flowProvider }, async ({ baseUrl, keyStore, host, port }) => {
+    const { plaintextKey } = await keyStore.createKey({ client: "antigravity" });
+    const headers = { Authorization: `Bearer ${plaintextKey}` };
+
+    const notFound = await fetch(`${baseUrl}/unknown/route`, { headers });
+    assert.equal(notFound.status, 404);
+
+    const staleRes = await fetch(`${baseUrl}/flow/capabilities`, { headers });
+    assert.equal(staleRes.status, 200);
+    const staleBody = await staleRes.json();
+    assert.equal(staleBody.stale, true);
+
+    const errRes = await fetch(`${baseUrl}/flow/status`, { headers });
+    assert.equal(errRes.status, 500);
+    const errText = await errRes.text();
+    assert.equal(errText.includes("secret"), false);
+    assert.equal(errText.includes(plaintextKey), false);
+
+    // 413 Payload Too Large via Content-Length header
+    const tooLargeStatus = await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host,
+          port,
+          path: "/health",
+          method: "GET",
+          headers: { "Content-Length": "9999999" }
+        },
+        (res) => resolve(res.statusCode)
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(tooLargeStatus, 413);
+  });
+});

@@ -95,7 +95,10 @@ async function handleBridgeRequest(action) {
   }
 
   if (action === "FLOW_CAPABILITIES") {
-    const caps = await sendMessageToFlowTab(tab.id, { type: "FLOWPILOT_INSPECT_SETTINGS" });
+    const caps = await sendMessageToFlowTab(tab.id, {
+      type: "FLOWPILOT_INSPECT_SETTINGS",
+      autoOpen: true
+    });
     return {
       available: Boolean(caps?.isFlow),
       stale: false,

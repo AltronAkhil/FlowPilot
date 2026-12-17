@@ -220,12 +220,31 @@
     )];
     const availableModels = uniqueLabels(allControls.filter((x) => modelRegex.test(x.label)));
     const availableVideoModels = uniqueLabels(allControls.filter((x) => videoModelRegex.test(x.label)));
-    const aspectRatios = uniqueLabels(allControls.filter((x) => aspectRegex.test(x.label)));
+    const rawAspectRatios = uniqueLabels(allControls.filter((x) => aspectRegex.test(x.label)));
     const durationOptions = uniqueLabels(allControls.filter((x) => durationRegex.test(x.label)));
     const outputCountOptions = uniqueLabels(allControls.filter((x) => countRegex.test(x.label)));
     const selectedSettings = allControls.filter((x) => x.selected);
     const confirmationRequired = visibleButtons.some((x) => confirmRegex.test(x.label));
 
+    const resolutionOptions = uniqueLabels(allControls.filter((x) => resolutionRegex.test(x.label)));
+    const qualityOptions = uniqueLabels(
+      allControls.filter((x) => /\b(low|medium|high|ultra|fast|quality)\b/i.test(x.label))
+    );
+    const capabilityStatus = {
+      models: availableModels.length > 0 ? "discovered" : "not_inspected_nested_dropdown",
+      videoModels:
+        currentGenerationMode === "image"
+          ? "inactive_mode_image"
+          : availableVideoModels.length > 0
+            ? "discovered"
+            : "not_inspected_nested_dropdown",
+      durations:
+        currentGenerationMode === "image"
+          ? "inactive_mode_image"
+          : durationOptions.length > 0
+            ? "discovered"
+            : "unavailable_in_current_view"
+    };
     const triggerText = settingsTrigger?.text || "";
     const triggerDurationMatch = triggerText.match(/\b(\d+\s*s)\b/i);
     if (triggerDurationMatch && !durationOptions.includes(triggerDurationMatch[1])) {
@@ -290,6 +309,11 @@
       triggerText.match(/\b(x[1-9]\d*)\b/i)?.[1] ||
       null;
 
+    const aspectRatios = [...new Set(rawAspectRatios.map(normalizeAspect).filter(Boolean))];
+    if (currentAspectRatio && !aspectRatios.includes(currentAspectRatio)) {
+      aspectRatios.push(currentAspectRatio);
+    }
+
     return {
       isFlow: isFlowUrl(),
       pageType: getPageType(),
@@ -308,8 +332,11 @@
       availableModels,
       availableVideoModels,
       aspectRatios,
+      resolutionOptions,
+      qualityOptions,
       durationOptions,
       outputCountOptions,
+      capabilityStatus,
       selectedSettings,
       visibleTabs,
       selectedTabs,
@@ -354,6 +381,60 @@
     };
   };
 
+  const hasOpenSettingsUi = (snapshot) =>
+    Boolean(
+      snapshot &&
+      (snapshot.visibleDialogsAndPopovers?.length > 0 ||
+        snapshot.visibleRadioOptions?.length > 0 ||
+        snapshot.visibleTabs?.length > 0 ||
+        snapshot.visibleMenuItems?.length > 0 ||
+        snapshot.visibleListboxOptions?.length > 0)
+    );
+
+  const inspectSettingsWithAutoOpen = async () => {
+    const initial = inspectSettings();
+    if (hasOpenSettingsUi(initial)) {
+      return initial;
+    }
+
+    const trigger =
+      document.querySelector('button[aria-label="Settings trigger"], [role="button"][aria-label="Settings trigger"]') ||
+      [...document.querySelectorAll('button, [role="button"]')].find(
+        (el) => visible(el) && /settings/i.test(el.getAttribute("aria-label") || "")
+      ) ||
+      null;
+
+    if (!trigger || trigger.disabled || trigger.getAttribute("aria-disabled") === "true") {
+      return initial;
+    }
+
+    let openedByUs = false;
+    try {
+      trigger.click();
+      openedByUs = true;
+
+      const deadline = Date.now() + 700;
+      let snapshot = inspectSettings();
+      while (!hasOpenSettingsUi(snapshot) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+        snapshot = inspectSettings();
+      }
+      return snapshot;
+    } finally {
+      if (openedByUs) {
+        try {
+          if (trigger.getAttribute("aria-expanded") === "true") {
+            trigger.click();
+          } else {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          }
+        } catch {
+          // Best-effort UI restore
+        }
+      }
+    }
+  };
+
   chrome.runtime.sendMessage({
     type: "FLOW_PAGE_STATUS",
     detected: isFlowUrl(),
@@ -366,6 +447,10 @@
       return;
     }
     if (message?.type === "FLOWPILOT_INSPECT_SETTINGS") {
+      if (message?.autoOpen) {
+        inspectSettingsWithAutoOpen().then(sendResponse);
+        return true;
+      }
       sendResponse(inspectSettings());
       return;
     }
@@ -384,7 +469,61 @@
   const notifyUrlChange = () => {
     if (location.href === lastUrl) return;
     lastUrl = location.href;
-    chrome.runtime.sendMessage({
+    const hasOpenSettingsUi = (snapshot) =>
+    Boolean(
+      snapshot &&
+      (snapshot.visibleDialogsAndPopovers?.length > 0 ||
+        snapshot.visibleRadioOptions?.length > 0 ||
+        snapshot.visibleTabs?.length > 0 ||
+        snapshot.visibleMenuItems?.length > 0 ||
+        snapshot.visibleListboxOptions?.length > 0)
+    );
+
+  const inspectSettingsWithAutoOpen = async () => {
+    const initial = inspectSettings();
+    if (hasOpenSettingsUi(initial)) {
+      return initial;
+    }
+
+    const trigger =
+      document.querySelector('button[aria-label="Settings trigger"], [role="button"][aria-label="Settings trigger"]') ||
+      [...document.querySelectorAll('button, [role="button"]')].find(
+        (el) => visible(el) && /settings/i.test(el.getAttribute("aria-label") || "")
+      ) ||
+      null;
+
+    if (!trigger || trigger.disabled || trigger.getAttribute("aria-disabled") === "true") {
+      return initial;
+    }
+
+    let openedByUs = false;
+    try {
+      trigger.click();
+      openedByUs = true;
+
+      const deadline = Date.now() + 700;
+      let snapshot = inspectSettings();
+      while (!hasOpenSettingsUi(snapshot) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50));
+        snapshot = inspectSettings();
+      }
+      return snapshot;
+    } finally {
+      if (openedByUs) {
+        try {
+          if (trigger.getAttribute("aria-expanded") === "true") {
+            trigger.click();
+          } else {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          }
+        } catch {
+          // Best-effort UI restore
+        }
+      }
+    }
+  };
+
+  chrome.runtime.sendMessage({
       type: "FLOW_PAGE_STATUS",
       detected: isFlowUrl(),
       pageType: getPageType(),
