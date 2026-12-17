@@ -1,7 +1,6 @@
-// FlowPilot Phase 2D.2: Hardened Persistent Connect Key Storage (Node.js)
-// Stores only hashed key records and metadata on disk using atomic writes,
-// cross-process lockfiles, strict corruption/permission error handling, and
-// best-effort Windows user-only ACL restriction.
+// FlowPilot Phase 2D Final: Persistent Connect Key Storage (Node.js)
+// Uses `proper-lockfile` for cross-process locking, atomic temp-file writes with fsync,
+// strict schema/record validation, and Windows ACL status reporting.
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -9,6 +8,7 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import lockfile from "proper-lockfile";
 import {
   generateConnectKey,
   verifyConnectKey,
@@ -37,16 +37,6 @@ export function getDefaultKeyStorePath() {
   return path.join(os.homedir(), ".flowpilot", "connect-keys.json");
 }
 
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
 async function restrictWindowsAclBestEffort(targetPath) {
   if (process.platform !== "win32") {
     return { applied: false, reason: "non_windows_platform" };
@@ -70,137 +60,43 @@ async function restrictWindowsAclBestEffort(targetPath) {
 
 export function createKeyStore(
   filePath = getDefaultKeyStorePath(),
-  { lockTimeoutMs = 5000, pollIntervalMs = 25 } = {}
+  { lockTimeoutMs = 5000, staleMs = 10000 } = {}
 ) {
   let lockChain = Promise.resolve();
-  const lockPath = `${filePath}.lock`;
-  const recoverLockPath = `${lockPath}.recover`;
-
-  const acquireCrossProcessLock = async () => {
-    const dir = path.dirname(filePath);
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-
-    const token = crypto.randomUUID();
-    const deadline = Date.now() + lockTimeoutMs;
-
-    while (true) {
-      try {
-        const handle = await fs.open(lockPath, "wx", 0o600);
-        try {
-          await handle.writeFile(
-            JSON.stringify({
-              pid: process.pid,
-              hostname: os.hostname(),
-              createdAt: Date.now(),
-              token
-            }),
-            "utf8"
-          );
-        } finally {
-          await handle.close();
-        }
-        return token;
-      } catch (err) {
-        if (err?.code !== "EEXIST") throw err;
-
-        // Only recover a lock if its owning local process is confirmed dead.
-        // Use an atomic recovery meta-lock and re-verify exact token+pid to prevent TOCTOU races.
-        try {
-          const raw = await fs.readFile(lockPath, "utf8");
-          const info = JSON.parse(raw);
-          const sameHost = !info?.hostname || info.hostname === os.hostname();
-          const hasValidPid = Number.isInteger(info?.pid) && info.pid > 0;
-          if (sameHost && hasValidPid && !isProcessAlive(info.pid)) {
-            let recoverHandle = null;
-            const recoverToken = crypto.randomUUID();
-            try {
-              try {
-                recoverHandle = await fs.open(recoverLockPath, "wx", 0o600);
-              } catch (recErr) {
-                if (recErr?.code === "EEXIST") {
-                  const recRaw = await fs.readFile(recoverLockPath, "utf8").catch(() => "");
-                  const recInfo = recRaw ? JSON.parse(recRaw) : null;
-                  const recSameHost = !recInfo?.hostname || recInfo.hostname === os.hostname();
-                  const recValidPid = Number.isInteger(recInfo?.pid) && recInfo.pid > 0;
-                  if (recSameHost && recValidPid && !isProcessAlive(recInfo.pid)) {
-                    await fs.unlink(recoverLockPath).catch(() => {});
-                    recoverHandle = await fs.open(recoverLockPath, "wx", 0o600);
-                  }
-                }
-              }
-
-              if (recoverHandle) {
-                try {
-                  await recoverHandle.writeFile(
-                    JSON.stringify({
-                      pid: process.pid,
-                      hostname: os.hostname(),
-                      createdAt: Date.now(),
-                      token: recoverToken
-                    }),
-                    "utf8"
-                  );
-                } finally {
-                  await recoverHandle.close().catch(() => {});
-                }
-
-                const recheckRaw = await fs.readFile(lockPath, "utf8");
-                const recheckInfo = JSON.parse(recheckRaw);
-                if (recheckInfo?.token === info.token && recheckInfo?.pid === info.pid) {
-                  await fs.unlink(lockPath).catch(() => {});
-                }
-              }
-            } catch {
-              // Another process is recovering or lock already changed; do not steal
-            } finally {
-              if (recoverHandle) {
-                try {
-                  const recRaw = await fs.readFile(recoverLockPath, "utf8");
-                  const recInfo = JSON.parse(recRaw);
-                  if (recInfo?.token === recoverToken && recInfo?.pid === process.pid) {
-                    await fs.unlink(recoverLockPath).catch(() => {});
-                  }
-                } catch {
-                  // Already removed
-                }
-              }
-            }
-            continue;
-          }
-        } catch {
-          // Lock file may be mid-write or unreadable; do not steal, wait and retry
-        }
-
-        if (Date.now() >= deadline) {
-          throw new KeyStoreError(
-            `Timed out waiting for key store lock at "${lockPath}".`,
-            "KEYSTORE_LOCK_TIMEOUT"
-          );
-        }
-        await new Promise((r) => setTimeout(r, pollIntervalMs));
-      }
-    }
-  };
-
-  const releaseCrossProcessLock = async (token) => {
-    try {
-      const raw = await fs.readFile(lockPath, "utf8");
-      const info = JSON.parse(raw);
-      if (info?.token === token && info?.pid === process.pid) {
-        await fs.unlink(lockPath).catch(() => {});
-      }
-    } catch {
-      // Lock already removed
-    }
-  };
+  let lastAclStatus = { applied: false, reason: "not_written_yet" };
 
   const withLock = (fn) => {
     const next = lockChain.then(async () => {
-      const token = await acquireCrossProcessLock();
+      const dir = path.dirname(filePath);
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+
+      const retryCount = Math.max(0, Math.floor(lockTimeoutMs / 50));
+      let release;
+      try {
+        release = await lockfile.lock(filePath, {
+          realpath: false,
+          stale: staleMs,
+          retries: {
+            retries: retryCount,
+            minTimeout: 25,
+            maxTimeout: 50
+          }
+        });
+      } catch (err) {
+        if (err?.code === "ELOCKED") {
+          throw new KeyStoreError(
+            `Timed out waiting for key store lock at "${filePath}.lock".`,
+            "KEYSTORE_LOCK_TIMEOUT",
+            err
+          );
+        }
+        throw err;
+      }
+
       try {
         return await fn();
       } finally {
-        await releaseCrossProcessLock(token);
+        await release().catch(() => {});
       }
     });
     lockChain = next.catch(() => {});
@@ -234,6 +130,13 @@ export function createKeyStore(
       );
     }
 
+    if (!Array.isArray(parsed) && parsed?.version !== undefined && parsed.version !== 1) {
+      throw new KeyStoreError(
+        `Key store at "${filePath}" has unsupported schema version. Original file preserved for recovery.`,
+        "KEYSTORE_CORRUPTED"
+      );
+    }
+
     const list = Array.isArray(parsed) ? parsed : parsed?.keys;
     if (!Array.isArray(list)) {
       throw new KeyStoreError(
@@ -263,8 +166,6 @@ export function createKeyStore(
 
     return list;
   };
-
-  let lastAclStatus = { applied: false, reason: "not_written_yet" };
 
   const writeRecordsUnsafe = async (records) => {
     const dir = path.dirname(filePath);

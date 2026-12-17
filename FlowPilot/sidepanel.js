@@ -159,6 +159,56 @@ async function checkFlow() {
 
 let lastDiagnostics = "";
 
+function isMissingReceiverError(error) {
+  const msg = error?.message || String(error || "");
+  return (
+    msg.includes("Receiving end does not exist") ||
+    msg.includes("Could not establish connection")
+  );
+}
+
+async function sendMessageToFlowTab(tabId, message) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message);
+  } catch (error) {
+    if (!isMissingReceiverError(error)) {
+      throw error;
+    }
+
+    if (!chrome.scripting?.executeScript) {
+      throw new Error(
+        "Extension scripting permission is unavailable. Reload FlowPilot and refresh the Google Flow tab."
+      );
+    }
+
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["content.js"]
+      });
+    } catch (injectError) {
+      const injectMsg = injectError?.message || String(injectError || "");
+      if (/cannot access|restricted|chrome:\/\//i.test(injectMsg)) {
+        throw new Error("The active tab is a restricted browser page. Switch to a Google Flow tab and retry.");
+      }
+      throw new Error(
+        `Content script injection failed (${injectMsg || "unknown error"}). Refresh the Google Flow tab and retry.`
+      );
+    }
+
+    try {
+      return await chrome.tabs.sendMessage(tabId, message);
+    } catch (retryError) {
+      if (isMissingReceiverError(retryError)) {
+        throw new Error(
+          "Google Flow tab does not have an accessible content script. Refresh the Google Flow tab and retry."
+        );
+      }
+      throw retryError;
+    }
+  }
+}
+
 async function inspectFlowPage() {
   $("diagnosticOutput").textContent = "Inspecting the active tab…";
   $("inspectFlowBtn").disabled = true;
@@ -168,7 +218,7 @@ async function inspectFlowPage() {
     if (!tab?.id || !isFlowTabUrl(tabUrl)) {
       throw new Error("Open a Google Flow page (flow.google.com or labs.google/fx/tools/flow) in the active tab, then inspect again.");
     }
-    const result = await chrome.tabs.sendMessage(tab.id, { type: "FLOWPILOT_INSPECT" });
+    const result = await sendMessageToFlowTab(tab.id, { type: "FLOWPILOT_INSPECT" });
     if (!result?.isFlow) throw new Error("The active page was not recognized as Google Flow.");
     const summary = {
       page: result.title,
@@ -201,7 +251,7 @@ async function inspectFlowSettings() {
     if (!tab?.id || !isFlowTabUrl(tabUrl)) {
       throw new Error("Open a Google Flow page (flow.google.com or labs.google/fx/tools/flow) in the active tab, then inspect again.");
     }
-    const result = await chrome.tabs.sendMessage(tab.id, { type: "FLOWPILOT_INSPECT_SETTINGS" });
+    const result = await sendMessageToFlowTab(tab.id, { type: "FLOWPILOT_INSPECT_SETTINGS" });
     if (!result?.isFlow) throw new Error("The active page was not recognized as Google Flow.");
 
     const hasOpenSettings =
@@ -278,7 +328,7 @@ async function inspectModelDropdown() {
     if (!tab?.id || !isFlowTabUrl(tabUrl)) {
       throw new Error("Open a Google Flow project in the active tab, then inspect model again.");
     }
-    const result = await chrome.tabs.sendMessage(tab.id, { type: "FLOWPILOT_INSPECT_MODEL_DROPDOWN" });
+    const result = await sendMessageToFlowTab(tab.id, { type: "FLOWPILOT_INSPECT_MODEL_DROPDOWN" });
     if (!result?.isFlow) throw new Error("The active page was not recognized as Google Flow.");
 
     lastDiagnostics = JSON.stringify(result, null, 2);

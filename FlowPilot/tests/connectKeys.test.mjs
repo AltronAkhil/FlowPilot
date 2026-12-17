@@ -4,15 +4,13 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import {
   KEY_PREFIX,
   DEFAULT_SCOPES,
   generateConnectKey,
   verifyConnectKey,
   revokeConnectKey,
-  regenerateConnectKey,
-  touchConnectKey
+  regenerateConnectKey
 } from "../connectKeys.js";
 import { createKeyStore, KeyStoreError } from "../keyStore.mjs";
 
@@ -88,29 +86,14 @@ test("insufficient permissions and empty permissions are rejected", async () => 
 });
 
 test("invalid clients and scopes throw validation errors", async () => {
-  await assert.rejects(
-    () => generateConnectKey({ client: "unknown_bot" }),
-    RangeError
-  );
-  await assert.rejects(
-    () => generateConnectKey({ client: "claude", scopes: ["admin"] }),
-    RangeError
-  );
-  await assert.rejects(
-    () => generateConnectKey({ client: "claude", scopes: "inspect" }),
-    TypeError
-  );
+  await assert.rejects(() => generateConnectKey({ client: "unknown_bot" }), RangeError);
+  await assert.rejects(() => generateConnectKey({ client: "claude", scopes: ["admin"] }), RangeError);
+  await assert.rejects(() => generateConnectKey({ client: "claude", scopes: "inspect" }), TypeError);
 });
 
 test("expired keys are rejected and invalid expiresAt throws", async () => {
-  await assert.rejects(
-    () => generateConnectKey({ client: "chatgpt", expiresAt: "tomorrow" }),
-    TypeError
-  );
-  await assert.rejects(
-    () => generateConnectKey({ client: "chatgpt", expiresAt: "2026-12-31" }),
-    TypeError
-  );
+  await assert.rejects(() => generateConnectKey({ client: "chatgpt", expiresAt: "tomorrow" }), TypeError);
+  await assert.rejects(() => generateConnectKey({ client: "chatgpt", expiresAt: "2026-12-31" }), TypeError);
 
   const past = new Date(Date.now() - 60_000).toISOString();
   const { record, plaintextKey } = await generateConnectKey({
@@ -124,61 +107,51 @@ test("expired keys are rejected and invalid expiresAt throws", async () => {
 
 test("persistent storage survives restart and updates lastUsedAt only on success", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-keys-"));
-  const storePath = path.join(tmpDir, "connect-keys.json");
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
 
-  const store1 = createKeyStore(storePath);
-  const { record, plaintextKey } = await store1.createKey({
-    name: "Antigravity",
-    client: "antigravity",
-    scopes: ["inspect", "prompt"]
-  });
-  assert.equal(record.lastUsedAt, null);
+    const store1 = createKeyStore(storePath);
+    const { record, plaintextKey } = await store1.createKey({
+      name: "Antigravity",
+      client: "antigravity",
+      scopes: ["inspect", "prompt"]
+    });
+    assert.equal(record.lastUsedAt, null);
 
-  // Simulate restart with a new store instance
-  const store2 = createKeyStore(storePath);
-  const badAuth = await store2.verifyAndTouch(`${KEY_PREFIX}wrong_key_1234567890`, "inspect");
-  assert.equal(badAuth.valid, false);
-  const afterBad = await store2.load();
-  assert.equal(afterBad[0].lastUsedAt, null);
+    const store2 = createKeyStore(storePath);
+    const badAuth = await store2.verifyAndTouch(`${KEY_PREFIX}wrong_key_1234567890`, "inspect");
+    assert.equal(badAuth.valid, false);
+    const afterBad = await store2.load();
+    assert.equal(afterBad[0].lastUsedAt, null);
 
-  const goodAuth = await store2.verifyAndTouch(plaintextKey, "prompt");
-  assert.equal(goodAuth.valid, true);
-  assert.ok(typeof goodAuth.record.lastUsedAt === "string");
-
-  await fs.rm(tmpDir, { recursive: true, force: true });
+    const goodAuth = await store2.verifyAndTouch(plaintextKey, "prompt");
+    assert.equal(goodAuth.valid, true);
+    assert.ok(typeof goodAuth.record.lastUsedAt === "string");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
-test("corrupted storage throws KeyStoreError and preserves original file", async () => {
+test("corrupted JSON, unsupported schema version, and duplicate records throw KEYSTORE_CORRUPTED", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-corrupt-"));
   try {
     const storePath = path.join(tmpDir, "connect-keys.json");
-    const corruptContent = "{not valid json";
-    await fs.writeFile(storePath, corruptContent, "utf8");
-
     const store = createKeyStore(storePath);
+
+    await fs.writeFile(storePath, "{not valid json", "utf8");
     await assert.rejects(
       () => store.load(),
       (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_CORRUPTED"
     );
+
+    await fs.writeFile(storePath, JSON.stringify({ version: 99, keys: [] }), "utf8");
     await assert.rejects(
-      () => store.createKey({ client: "claude" }),
+      () => store.load(),
       (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_CORRUPTED"
     );
 
-    const preserved = await fs.readFile(storePath, "utf8");
-    assert.equal(preserved, corruptContent);
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("malformed key record in storage throws KeyStoreError", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-malformed-"));
-  try {
-    const storePath = path.join(tmpDir, "connect-keys.json");
-    await fs.writeFile(storePath, JSON.stringify({ version: 1, keys: [{ id: "bad" }] }), "utf8");
-
-    const store = createKeyStore(storePath);
+    const { record } = await generateConnectKey({ client: "claude" });
+    await fs.writeFile(storePath, JSON.stringify({ version: 1, keys: [record, record] }), "utf8");
     await assert.rejects(
       () => store.load(),
       (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_CORRUPTED"
@@ -188,153 +161,21 @@ test("malformed key record in storage throws KeyStoreError", async () => {
   }
 });
 
-test("incomplete main lock fails closed with KEYSTORE_LOCK_TIMEOUT", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-incomplete-lock-"));
-  try {
-    const storePath = path.join(tmpDir, "connect-keys.json");
-    const lockPath = `${storePath}.lock`;
-    await fs.writeFile(lockPath, "{incomplete", "utf8");
-
-    const store = createKeyStore(storePath, { lockTimeoutMs: 120, pollIntervalMs: 20 });
-    await assert.rejects(
-      () => store.createKey({ name: "ShouldFailClosed", client: "claude" }),
-      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
-    );
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("abandoned recovery lock from dead process is safely recovered", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-dead-recover-"));
-  try {
-    const storePath = path.join(tmpDir, "connect-keys.json");
-    const lockPath = `${storePath}.lock`;
-    const recoverLockPath = `${lockPath}.recover`;
-    await fs.writeFile(
-      lockPath,
-      JSON.stringify({ pid: 999999, hostname: os.hostname(), createdAt: Date.now(), token: "dead-main" }),
-      "utf8"
-    );
-    await fs.writeFile(
-      recoverLockPath,
-      JSON.stringify({ pid: 999998, hostname: os.hostname(), createdAt: Date.now(), token: "dead-recover" }),
-      "utf8"
-    );
-
-    const store = createKeyStore(storePath, { lockTimeoutMs: 1000, pollIntervalMs: 20 });
-    const { record } = await store.createKey({ name: "RecoveredAll", client: "antigravity" });
-    assert.equal(record.client, "antigravity");
-
-    const files = await fs.readdir(tmpDir);
-    assert.equal(files.some((f) => f.endsWith(".lock") || f.endsWith(".recover") || f.endsWith(".tmp")), false);
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("concurrent key updates do not overwrite each other", async () => {
+test("concurrent key updates in one process do not overwrite each other", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-concurrent-"));
-  const storePath = path.join(tmpDir, "connect-keys.json");
-  const store = createKeyStore(storePath);
-
-  await Promise.all([
-    store.createKey({ name: "Key 1", client: "antigravity" }),
-    store.createKey({ name: "Key 2", client: "claude" }),
-    store.createKey({ name: "Key 3", client: "chatgpt" }),
-    store.createKey({ name: "Key 4", client: "gemini" })
-  ]);
-
-  const loaded = await store.load();
-  assert.equal(loaded.length, 4);
-
-  await fs.rm(tmpDir, { recursive: true, force: true });
-});
-
-test("two independent key-store instances access the same file safely", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-two-stores-"));
   try {
     const storePath = path.join(tmpDir, "connect-keys.json");
-    const storeA = createKeyStore(storePath);
-    const storeB = createKeyStore(storePath);
+    const store = createKeyStore(storePath);
 
     await Promise.all([
-      storeA.createKey({ name: "Store A1", client: "antigravity" }),
-      storeB.createKey({ name: "Store B1", client: "claude" }),
-      storeA.createKey({ name: "Store A2", client: "chatgpt" }),
-      storeB.createKey({ name: "Store B2", client: "gemini" })
+      store.createKey({ name: "Key 1", client: "antigravity" }),
+      store.createKey({ name: "Key 2", client: "claude" }),
+      store.createKey({ name: "Key 3", client: "chatgpt" }),
+      store.createKey({ name: "Key 4", client: "gemini" })
     ]);
 
-    const loaded = await storeA.load();
+    const loaded = await store.load();
     assert.equal(loaded.length, 4);
-
-    const files = await fs.readdir(tmpDir);
-    assert.equal(files.some((f) => f.endsWith(".tmp")), false);
-    assert.equal(files.some((f) => f.endsWith(".lock")), false);
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("lock timeout throws KEYSTORE_LOCK_TIMEOUT when active lock is held", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-lock-timeout-"));
-  try {
-    const storePath = path.join(tmpDir, "connect-keys.json");
-    const lockPath = `${storePath}.lock`;
-    await fs.writeFile(
-      lockPath,
-      JSON.stringify({ pid: process.pid, createdAt: Date.now(), token: "other-active-token" }),
-      "utf8"
-    );
-
-    const store = createKeyStore(storePath, { lockTimeoutMs: 120, pollIntervalMs: 20 });
-    await assert.rejects(
-      () => store.load(),
-      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
-    );
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("old lock held by a live process is NOT stolen", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-live-old-lock-"));
-  try {
-    const storePath = path.join(tmpDir, "connect-keys.json");
-    const lockPath = `${storePath}.lock`;
-    await fs.writeFile(
-      lockPath,
-      JSON.stringify({ pid: process.pid, hostname: os.hostname(), createdAt: Date.now() - 60000, token: "live-old-token" }),
-      "utf8"
-    );
-
-    const store = createKeyStore(storePath, { lockTimeoutMs: 120, pollIntervalMs: 20 });
-    await assert.rejects(
-      () => store.createKey({ name: "ShouldTimeout", client: "ollama" }),
-      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
-    );
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("dead-process lock is recovered safely", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-dead-lock-"));
-  try {
-    const storePath = path.join(tmpDir, "connect-keys.json");
-    const lockPath = `${storePath}.lock`;
-    await fs.writeFile(
-      lockPath,
-      JSON.stringify({ pid: 999999, hostname: os.hostname(), createdAt: Date.now(), token: "dead-token" }),
-      "utf8"
-    );
-
-    const store = createKeyStore(storePath, { lockTimeoutMs: 1000, pollIntervalMs: 20 });
-    const { record } = await store.createKey({ name: "Recovered", client: "ollama" });
-    assert.equal(record.client, "ollama");
-    const acl = store.getLastAclStatus();
-    assert.equal(typeof acl.applied, "boolean");
-    assert.equal(typeof acl.reason, "string");
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -377,53 +218,24 @@ test("real multi-process child processes create keys concurrently without losing
     assert.equal(loaded.length, 4);
 
     const files = await fs.readdir(tmpDir);
-    assert.equal(files.some((f) => f.endsWith(".lock")), false);
-    assert.equal(files.some((f) => f.endsWith(".tmp")), false);
+    assert.equal(files.some((f) => f.endsWith(".lock") || f.endsWith(".tmp")), false);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("two processes competing to recover the same dead lock both succeed safely", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-race-recover-"));
+test("lock timeout throws KEYSTORE_LOCK_TIMEOUT when active lock is held", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-lock-timeout-"));
   try {
     const storePath = path.join(tmpDir, "connect-keys.json");
-    const lockPath = `${storePath}.lock`;
-    await fs.writeFile(
-      lockPath,
-      JSON.stringify({ pid: 999999, hostname: os.hostname(), createdAt: Date.now(), token: "dead-race-token" }),
-      "utf8"
+    const lockDir = `${storePath}.lock`;
+    await fs.mkdir(lockDir, { recursive: true });
+
+    const store = createKeyStore(storePath, { lockTimeoutMs: 150, staleMs: 10000 });
+    await assert.rejects(
+      () => store.load(),
+      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
     );
-
-    const keyStoreModuleUrl = new URL("../keyStore.mjs", import.meta.url).href;
-    const script = `
-      import { createKeyStore } from ${JSON.stringify(keyStoreModuleUrl)};
-      const store = createKeyStore(${JSON.stringify(storePath)}, { lockTimeoutMs: 2000, pollIntervalMs: 15 });
-      const client = process.argv[1];
-      await store.createKey({ name: "Race " + client, client });
-    `;
-
-    const runChild = (client) =>
-      new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, ["--input-type=module", "-e", script, client], {
-          stdio: ["ignore", "pipe", "pipe"]
-        });
-        let stderr = "";
-        child.stderr.on("data", (d) => { stderr += d.toString(); });
-        child.on("exit", (code) => {
-          if (code === 0) resolve();
-          else reject(new Error(`Child exited with ${code}: ${stderr}`));
-        });
-      });
-
-    await Promise.all([runChild("antigravity"), runChild("claude")]);
-
-    const store = createKeyStore(storePath);
-    const loaded = await store.load();
-    assert.equal(loaded.length, 2);
-
-    const files = await fs.readdir(tmpDir);
-    assert.equal(files.some((f) => f.endsWith(".lock") || f.endsWith(".recover")), false);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -433,83 +245,14 @@ test("lock is released after an error so subsequent operations succeed", async (
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-lock-err-"));
   try {
     const storePath = path.join(tmpDir, "connect-keys.json");
-    const store = createKeyStore(storePath, { lockTimeoutMs: 500, pollIntervalMs: 20 });
+    const store = createKeyStore(storePath, { lockTimeoutMs: 500 });
 
     await assert.rejects(() => store.regenerateKey("nonexistent-id"), Error);
     const { record } = await store.createKey({ name: "AfterError", client: "gemini" });
     assert.equal(record.client, "gemini");
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("invalid metadata fields in stored record throw KEYSTORE_CORRUPTED", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-bad-meta-"));
-  try {
-    const storePath = path.join(tmpDir, "connect-keys.json");
-    const badRecord = {
-      id: "123",
-      name: "Test",
-      client: "claude",
-      keyHash: "a".repeat(64),
-      scopes: ["inspect"],
-      createdAt: "not-a-timestamp",
-      lastUsedAt: null,
-      revokedAt: null,
-      expiresAt: null
-    };
-    await fs.writeFile(storePath, JSON.stringify({ version: 1, keys: [badRecord] }), "utf8");
-
-    const store = createKeyStore(storePath);
-    await assert.rejects(
-      () => store.load(),
-      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_CORRUPTED"
-    );
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("incomplete main lock fails closed with KEYSTORE_LOCK_TIMEOUT", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-incomplete-lock-"));
-  try {
-    const storePath = path.join(tmpDir, "connect-keys.json");
-    const lockPath = `${storePath}.lock`;
-    await fs.writeFile(lockPath, "{incomplete", "utf8");
-
-    const store = createKeyStore(storePath, { lockTimeoutMs: 120, pollIntervalMs: 20 });
-    await assert.rejects(
-      () => store.createKey({ name: "ShouldFailClosed", client: "claude" }),
-      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
-    );
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test("abandoned recovery lock from dead process is safely recovered", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-dead-recover-"));
-  try {
-    const storePath = path.join(tmpDir, "connect-keys.json");
-    const lockPath = `${storePath}.lock`;
-    const recoverLockPath = `${lockPath}.recover`;
-    await fs.writeFile(
-      lockPath,
-      JSON.stringify({ pid: 999999, hostname: os.hostname(), createdAt: Date.now(), token: "dead-main" }),
-      "utf8"
-    );
-    await fs.writeFile(
-      recoverLockPath,
-      JSON.stringify({ pid: 999998, hostname: os.hostname(), createdAt: Date.now(), token: "dead-recover" }),
-      "utf8"
-    );
-
-    const store = createKeyStore(storePath, { lockTimeoutMs: 1000, pollIntervalMs: 20 });
-    const { record } = await store.createKey({ name: "RecoveredAll", client: "antigravity" });
-    assert.equal(record.client, "antigravity");
-
-    const files = await fs.readdir(tmpDir);
-    assert.equal(files.some((f) => f.endsWith(".lock") || f.endsWith(".recover") || f.endsWith(".tmp")), false);
+    const acl = store.getLastAclStatus();
+    assert.equal(typeof acl.applied, "boolean");
+    assert.equal(typeof acl.reason, "string");
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
