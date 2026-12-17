@@ -257,3 +257,42 @@ test("lock is released after an error so subsequent operations succeed", async (
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("two independent key-store instances access the same file safely", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-two-stores-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const storeA = createKeyStore(storePath);
+    const storeB = createKeyStore(storePath);
+
+    await Promise.all([
+      storeA.createKey({ name: "Store A1", client: "antigravity" }),
+      storeB.createKey({ name: "Store B1", client: "claude" }),
+      storeA.createKey({ name: "Store A2", client: "chatgpt" }),
+      storeB.createKey({ name: "Store B2", client: "gemini" })
+    ]);
+
+    const loaded = await storeA.load();
+    assert.equal(loaded.length, 4);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("proper-lockfile recovers stale lock after crashed process", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-stale-proper-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const lockDir = `${storePath}.lock`;
+    await fs.mkdir(lockDir, { recursive: true });
+    // Backdate lock directory mtime beyond staleMs (100ms)
+    const past = new Date(Date.now() - 5000);
+    await fs.utimes(lockDir, past, past);
+
+    const store = createKeyStore(storePath, { lockTimeoutMs: 1000, staleMs: 100 });
+    const { record } = await store.createKey({ name: "Recovered", client: "ollama" });
+    assert.equal(record.client, "ollama");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

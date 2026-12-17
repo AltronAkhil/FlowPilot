@@ -1,9 +1,11 @@
+import { sendMessageToFlowTab } from "./messaging.js";
+
 const $ = (id) => document.getElementById(id);
 const state = { projects: [], prompts: [], activeProjectId: null, settings: {} };
 
 const uid = () => crypto.randomUUID();
 const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, c => ({
-  "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
 }[c]));
 
 function toast(message) {
@@ -43,7 +45,7 @@ function renderScenes() {
   $("sceneList").innerHTML = scenes.length ? scenes.map((s, i) => `
     <article class="scene-card">
       <div class="scene-top">
-        <span class="scene-number">${String(i + 1).padStart(2,"0")}</span>
+        <span class="scene-number">${String(i + 1).padStart(2, "0")}</span>
         <span class="scene-title">${escapeHtml(s.title)}</span>
         <span class="scene-actions">
           <button class="icon-button" data-edit="${escapeHtml(s.id)}" title="Edit scene">✎</button>
@@ -158,56 +160,6 @@ async function checkFlow() {
 }
 
 let lastDiagnostics = "";
-
-function isMissingReceiverError(error) {
-  const msg = error?.message || String(error || "");
-  return (
-    msg.includes("Receiving end does not exist") ||
-    msg.includes("Could not establish connection")
-  );
-}
-
-async function sendMessageToFlowTab(tabId, message) {
-  try {
-    return await chrome.tabs.sendMessage(tabId, message);
-  } catch (error) {
-    if (!isMissingReceiverError(error)) {
-      throw error;
-    }
-
-    if (!chrome.scripting?.executeScript) {
-      throw new Error(
-        "Extension scripting permission is unavailable. Reload FlowPilot and refresh the Google Flow tab."
-      );
-    }
-
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId },
-        files: ["content.js"]
-      });
-    } catch (injectError) {
-      const injectMsg = injectError?.message || String(injectError || "");
-      if (/cannot access|restricted|chrome:\/\//i.test(injectMsg)) {
-        throw new Error("The active tab is a restricted browser page. Switch to a Google Flow tab and retry.");
-      }
-      throw new Error(
-        `Content script injection failed (${injectMsg || "unknown error"}). Refresh the Google Flow tab and retry.`
-      );
-    }
-
-    try {
-      return await chrome.tabs.sendMessage(tabId, message);
-    } catch (retryError) {
-      if (isMissingReceiverError(retryError)) {
-        throw new Error(
-          "Google Flow tab does not have an accessible content script. Refresh the Google Flow tab and retry."
-        );
-      }
-      throw retryError;
-    }
-  }
-}
 
 async function inspectFlowPage() {
   $("diagnosticOutput").textContent = "Inspecting the active tab…";
@@ -394,7 +346,7 @@ function bindEvents() {
 }
 
 async function init() {
-  const data = await chrome.storage.local.get(["projects","prompts","activeProjectId","settings"]);
+  const data = await chrome.storage.local.get(["projects", "prompts", "activeProjectId", "settings"]);
   state.projects = Array.isArray(data.projects) ? data.projects : [];
   state.prompts = Array.isArray(data.prompts) ? data.prompts : [];
   state.activeProjectId = data.activeProjectId || state.projects[0]?.id || null;
