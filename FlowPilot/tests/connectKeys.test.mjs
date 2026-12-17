@@ -188,6 +188,51 @@ test("malformed key record in storage throws KeyStoreError", async () => {
   }
 });
 
+test("incomplete main lock fails closed with KEYSTORE_LOCK_TIMEOUT", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-incomplete-lock-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const lockPath = `${storePath}.lock`;
+    await fs.writeFile(lockPath, "{incomplete", "utf8");
+
+    const store = createKeyStore(storePath, { lockTimeoutMs: 120, pollIntervalMs: 20 });
+    await assert.rejects(
+      () => store.createKey({ name: "ShouldFailClosed", client: "claude" }),
+      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("abandoned recovery lock from dead process is safely recovered", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-dead-recover-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const lockPath = `${storePath}.lock`;
+    const recoverLockPath = `${lockPath}.recover`;
+    await fs.writeFile(
+      lockPath,
+      JSON.stringify({ pid: 999999, hostname: os.hostname(), createdAt: Date.now(), token: "dead-main" }),
+      "utf8"
+    );
+    await fs.writeFile(
+      recoverLockPath,
+      JSON.stringify({ pid: 999998, hostname: os.hostname(), createdAt: Date.now(), token: "dead-recover" }),
+      "utf8"
+    );
+
+    const store = createKeyStore(storePath, { lockTimeoutMs: 1000, pollIntervalMs: 20 });
+    const { record } = await store.createKey({ name: "RecoveredAll", client: "antigravity" });
+    assert.equal(record.client, "antigravity");
+
+    const files = await fs.readdir(tmpDir);
+    assert.equal(files.some((f) => f.endsWith(".lock") || f.endsWith(".recover") || f.endsWith(".tmp")), false);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("concurrent key updates do not overwrite each other", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-concurrent-"));
   const storePath = path.join(tmpDir, "connect-keys.json");
@@ -420,6 +465,51 @@ test("invalid metadata fields in stored record throw KEYSTORE_CORRUPTED", async 
       () => store.load(),
       (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_CORRUPTED"
     );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("incomplete main lock fails closed with KEYSTORE_LOCK_TIMEOUT", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-incomplete-lock-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const lockPath = `${storePath}.lock`;
+    await fs.writeFile(lockPath, "{incomplete", "utf8");
+
+    const store = createKeyStore(storePath, { lockTimeoutMs: 120, pollIntervalMs: 20 });
+    await assert.rejects(
+      () => store.createKey({ name: "ShouldFailClosed", client: "claude" }),
+      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("abandoned recovery lock from dead process is safely recovered", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-dead-recover-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const lockPath = `${storePath}.lock`;
+    const recoverLockPath = `${lockPath}.recover`;
+    await fs.writeFile(
+      lockPath,
+      JSON.stringify({ pid: 999999, hostname: os.hostname(), createdAt: Date.now(), token: "dead-main" }),
+      "utf8"
+    );
+    await fs.writeFile(
+      recoverLockPath,
+      JSON.stringify({ pid: 999998, hostname: os.hostname(), createdAt: Date.now(), token: "dead-recover" }),
+      "utf8"
+    );
+
+    const store = createKeyStore(storePath, { lockTimeoutMs: 1000, pollIntervalMs: 20 });
+    const { record } = await store.createKey({ name: "RecoveredAll", client: "antigravity" });
+    assert.equal(record.client, "antigravity");
+
+    const files = await fs.readdir(tmpDir);
+    assert.equal(files.some((f) => f.endsWith(".lock") || f.endsWith(".recover") || f.endsWith(".tmp")), false);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

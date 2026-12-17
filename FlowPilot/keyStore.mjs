@@ -112,19 +112,57 @@ export function createKeyStore(
           const hasValidPid = Number.isInteger(info?.pid) && info.pid > 0;
           if (sameHost && hasValidPid && !isProcessAlive(info.pid)) {
             let recoverHandle = null;
+            const recoverToken = crypto.randomUUID();
             try {
-              recoverHandle = await fs.open(recoverLockPath, "wx", 0o600);
-              const recheckRaw = await fs.readFile(lockPath, "utf8");
-              const recheckInfo = JSON.parse(recheckRaw);
-              if (recheckInfo?.token === info.token && recheckInfo?.pid === info.pid) {
-                await fs.unlink(lockPath).catch(() => {});
+              try {
+                recoverHandle = await fs.open(recoverLockPath, "wx", 0o600);
+              } catch (recErr) {
+                if (recErr?.code === "EEXIST") {
+                  const recRaw = await fs.readFile(recoverLockPath, "utf8").catch(() => "");
+                  const recInfo = recRaw ? JSON.parse(recRaw) : null;
+                  const recSameHost = !recInfo?.hostname || recInfo.hostname === os.hostname();
+                  const recValidPid = Number.isInteger(recInfo?.pid) && recInfo.pid > 0;
+                  if (recSameHost && recValidPid && !isProcessAlive(recInfo.pid)) {
+                    await fs.unlink(recoverLockPath).catch(() => {});
+                    recoverHandle = await fs.open(recoverLockPath, "wx", 0o600);
+                  }
+                }
+              }
+
+              if (recoverHandle) {
+                try {
+                  await recoverHandle.writeFile(
+                    JSON.stringify({
+                      pid: process.pid,
+                      hostname: os.hostname(),
+                      createdAt: Date.now(),
+                      token: recoverToken
+                    }),
+                    "utf8"
+                  );
+                } finally {
+                  await recoverHandle.close().catch(() => {});
+                }
+
+                const recheckRaw = await fs.readFile(lockPath, "utf8");
+                const recheckInfo = JSON.parse(recheckRaw);
+                if (recheckInfo?.token === info.token && recheckInfo?.pid === info.pid) {
+                  await fs.unlink(lockPath).catch(() => {});
+                }
               }
             } catch {
               // Another process is recovering or lock already changed; do not steal
             } finally {
               if (recoverHandle) {
-                await recoverHandle.close().catch(() => {});
-                await fs.unlink(recoverLockPath).catch(() => {});
+                try {
+                  const recRaw = await fs.readFile(recoverLockPath, "utf8");
+                  const recInfo = JSON.parse(recRaw);
+                  if (recInfo?.token === recoverToken && recInfo?.pid === process.pid) {
+                    await fs.unlink(recoverLockPath).catch(() => {});
+                  }
+                } catch {
+                  // Already removed
+                }
               }
             }
             continue;
