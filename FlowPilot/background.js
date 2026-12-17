@@ -124,28 +124,22 @@ async function connectBridge() {
   }
 
   try {
-    const stored = await chrome.storage.local.get("bridgeToken").catch(() => ({}));
+    const stored = await chrome.storage.local.get(["bridgeToken", "pairingCode"]).catch(() => ({}));
     const bridgeToken = typeof stored?.bridgeToken === "string" ? stored.bridgeToken : undefined;
+    const pairingCode = typeof stored?.pairingCode === "string" ? stored.pairingCode : undefined;
 
     const ws = new WebSocket(BRIDGE_URL);
     bridgeSocket = ws;
 
     ws.addEventListener("open", () => {
-      reconnectAttempt = 0;
       const regPayload = {
         type: "register",
         extensionId: chrome.runtime.id,
         version: chrome.runtime.getManifest().version
       };
       if (bridgeToken) regPayload.bridgeToken = bridgeToken;
+      if (pairingCode) regPayload.pairingCode = pairingCode;
       ws.send(JSON.stringify(regPayload));
-
-      if (bridgeHeartbeatTimer) clearInterval(bridgeHeartbeatTimer);
-      bridgeHeartbeatTimer = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "heartbeat", timestamp: Date.now() }));
-        }
-      }, 15_000);
     });
 
     ws.addEventListener("message", async (event) => {
@@ -153,6 +147,17 @@ async function connectBridge() {
       try {
         msg = JSON.parse(event.data);
       } catch {
+        return;
+      }
+
+      if (msg?.type === "registered") {
+        reconnectAttempt = 0;
+        if (bridgeHeartbeatTimer) clearInterval(bridgeHeartbeatTimer);
+        bridgeHeartbeatTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "heartbeat", timestamp: Date.now() }));
+          }
+        }, 15_000);
         return;
       }
       if (

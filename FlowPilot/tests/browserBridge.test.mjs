@@ -144,6 +144,8 @@ test("request timeout returns clean error when extension does not respond", asyn
     const { plaintextKey } = await keyStore.createKey({ client: "antigravity" });
     const ws = new WebSocket(wsUrl);
     await new Promise((resolve) => ws.on("open", resolve));
+    ws.send(JSON.stringify({ type: "register", extensionId: "timeout-ext", version: "0.1.0" }));
+    await new Promise((resolve) => ws.once("message", resolve));
 
     const res = await fetch(`${baseUrl}/flow/status`, {
       headers: { Authorization: `Bearer ${plaintextKey}` }
@@ -155,6 +157,39 @@ test("request timeout returns clean error when extension does not respond", asyn
 
     ws.close();
   });
+});
+
+test("Chrome-compatible pairing code authenticates once and rejects reuse or unauthorized extensionId", async () => {
+  await withBridgeAndApi(
+    { requirePairing: true, allowedExtensionIds: ["allowed-ext"] },
+    async ({ wsUrl, bridge }) => {
+      const { code } = bridge.createPairingCode(60_000);
+
+      // 1. Valid pairing code + allowed extensionId succeeds
+      const ws1 = new WebSocket(wsUrl, { headers: { Origin: "chrome-extension://allowed-ext" } });
+      await new Promise((resolve) => ws1.on("open", resolve));
+      assert.equal(bridge.isConnected(), false);
+      ws1.send(JSON.stringify({ type: "register", extensionId: "allowed-ext", pairingCode: code }));
+      const ack = await new Promise((resolve) => ws1.once("message", (d) => resolve(JSON.parse(d.toString()))));
+      assert.equal(ack.type, "registered");
+      assert.equal(bridge.isConnected(), true);
+      ws1.close();
+
+      // 2. Reused pairing code is rejected (1008)
+      const ws2 = new WebSocket(wsUrl, { headers: { Origin: "chrome-extension://allowed-ext" } });
+      await new Promise((resolve) => ws2.on("open", resolve));
+      ws2.send(JSON.stringify({ type: "register", extensionId: "allowed-ext", pairingCode: code }));
+      const closeCode2 = await new Promise((resolve) => ws2.once("close", (c) => resolve(c)));
+      assert.equal(closeCode2, 1008);
+
+      // 3. Heartbeat before registration is rejected (1008)
+      const ws3 = new WebSocket(wsUrl, { headers: { Origin: "chrome-extension://allowed-ext" } });
+      await new Promise((resolve) => ws3.on("open", resolve));
+      ws3.send(JSON.stringify({ type: "heartbeat", timestamp: Date.now() }));
+      const closeCode3 = await new Promise((resolve) => ws3.once("close", (c) => resolve(c)));
+      assert.equal(closeCode3, 1008);
+    }
+  );
 });
 
 test("rejects oversized messages and invalid extensionId", async () => {

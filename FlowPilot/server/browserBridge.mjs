@@ -30,15 +30,19 @@ function sanitizeErrorMessage(msg) {
 
 export function createBrowserBridge({
   bridgeToken = process.env.FLOWPILOT_BRIDGE_TOKEN || null,
+  requirePairing = false,
   allowedExtensionIds = [],
   requestTimeoutMs = 8000,
   heartbeatTimeoutMs = 30_000,
+  capabilityTtlMs = 300_000,
   maxMessageBytes = 1024 * 1024,
   maxConcurrentRequests = 16
 } = {}) {
   const allowedOriginSet = new Set(
     allowedExtensionIds.map((id) => `chrome-extension://${id}`.toLowerCase())
   );
+  const allowedExtSet = new Set(allowedExtensionIds);
+  const pairingCodes = new Map(); // code -> { expiresAt, used }
 
   let activeSocket = null;
   let bridgeState = BRIDGE_STATES.DISCONNECTED;
@@ -77,7 +81,7 @@ export function createBrowserBridge({
       clearConnection(BRIDGE_STATES.DISCONNECTED);
     }
 
-    let authenticated = !bridgeToken || req?.headers?.["x-flowpilot-bridge-token"] === bridgeToken;
+    let authenticated = !bridgeToken && !requirePairing;
     let registered = false;
     activeSocket = ws;
     bridgeState = BRIDGE_STATES.AWAITING_REGISTRATION;
@@ -109,8 +113,12 @@ export function createBrowserBridge({
           ws.close(1008, "Duplicate registration");
           return;
         }
-        if (bridgeToken && !authenticated) {
-          if (msg.bridgeToken === bridgeToken) {
+        if ((bridgeToken || requirePairing) && !authenticated) {
+          const pairingEntry = typeof msg.pairingCode === "string" ? pairingCodes.get(msg.pairingCode) : null;
+          if (pairingEntry && !pairingEntry.used && pairingEntry.expiresAt > Date.now()) {
+            pairingEntry.used = true;
+            authenticated = true;
+          } else if (bridgeToken && msg.bridgeToken === bridgeToken) {
             authenticated = true;
           } else {
             bridgeState = BRIDGE_STATES.REJECTED;
@@ -123,6 +131,11 @@ export function createBrowserBridge({
           ws.close(1008, "Invalid extensionId");
           return;
         }
+        if (allowedExtSet.size > 0 && !allowedExtSet.has(msg.extensionId.trim())) {
+          bridgeState = BRIDGE_STATES.REJECTED;
+          ws.close(1008, "Unauthorized extensionId");
+          return;
+        }
         registered = true;
         bridgeState = BRIDGE_STATES.CONNECTED;
         extensionId = msg.extensionId.trim();
@@ -131,7 +144,7 @@ export function createBrowserBridge({
         return;
       }
 
-      if (!authenticated) {
+      if (!authenticated || !registered) {
         ws.close(1008, "Unauthorized");
         return;
       }
@@ -170,7 +183,7 @@ export function createBrowserBridge({
     if (!ALLOWED_ACTIONS.has(action)) {
       return Promise.reject(new Error(`Unsupported bridge action "${action}".`));
     }
-    if (!activeSocket || activeSocket.readyState !== 1) {
+    if (!activeSocket || activeSocket.readyState !== 1 || bridgeState !== BRIDGE_STATES.CONNECTED) {
       return Promise.reject(new Error("Chrome extension is not connected to the local bridge."));
     }
     if (pendingRequests.size >= maxConcurrentRequests) {
@@ -224,7 +237,14 @@ export function createBrowserBridge({
       });
     },
 
-    isConnected: () => Boolean(activeSocket && activeSocket.readyState === 1),
+    createPairingCode(ttlMs = 120_000) {
+      const code = crypto.randomBytes(24).toString("base64url");
+      const expiresAt = Date.now() + ttlMs;
+      pairingCodes.set(code, { expiresAt, used: false });
+      return { code, expiresAt: new Date(expiresAt).toISOString() };
+    },
+
+    isConnected: () => Boolean(activeSocket && activeSocket.readyState === 1 && bridgeState === BRIDGE_STATES.CONNECTED),
     getExtensionId: () => extensionId,
     getBridgeState: () => ({
       state: bridgeState,
@@ -269,7 +289,18 @@ export function createBrowserBridge({
         };
       }
       try {
-        return await sendRequest("FLOW_CAPABILITIES");
+        const res = await sendRequest("FLOW_CAPABILITIES");
+        const inspectedAt = res?.inspectedAt || null;
+        const ageMs = inspectedAt ? Date.now() - Date.parse(inspectedAt) : Infinity;
+        const stale = !res?.available || !inspectedAt || ageMs > capabilityTtlMs;
+        const freshness = !res?.available
+          ? "unavailable"
+          : !inspectedAt
+            ? "unknown"
+            : stale
+              ? "stale"
+              : "fresh";
+        return { ...res, stale, freshness };
       } catch (err) {
         return {
           available: false,
