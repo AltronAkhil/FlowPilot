@@ -70,10 +70,11 @@ async function restrictWindowsAclBestEffort(targetPath) {
 
 export function createKeyStore(
   filePath = getDefaultKeyStorePath(),
-  { lockTimeoutMs = 5000, staleLockMs = 30000, pollIntervalMs = 25 } = {}
+  { lockTimeoutMs = 5000, pollIntervalMs = 25 } = {}
 ) {
   let lockChain = Promise.resolve();
   const lockPath = `${filePath}.lock`;
+  const recoverLockPath = `${lockPath}.recover`;
 
   const acquireCrossProcessLock = async () => {
     const dir = path.dirname(filePath);
@@ -103,14 +104,29 @@ export function createKeyStore(
         if (err?.code !== "EEXIST") throw err;
 
         // Only recover a lock if its owning local process is confirmed dead.
-        // Never steal a lock merely because it is old or mid-write.
+        // Use an atomic recovery meta-lock and re-verify exact token+pid to prevent TOCTOU races.
         try {
           const raw = await fs.readFile(lockPath, "utf8");
           const info = JSON.parse(raw);
           const sameHost = !info?.hostname || info.hostname === os.hostname();
           const hasValidPid = Number.isInteger(info?.pid) && info.pid > 0;
           if (sameHost && hasValidPid && !isProcessAlive(info.pid)) {
-            await fs.unlink(lockPath).catch(() => {});
+            let recoverHandle = null;
+            try {
+              recoverHandle = await fs.open(recoverLockPath, "wx", 0o600);
+              const recheckRaw = await fs.readFile(lockPath, "utf8");
+              const recheckInfo = JSON.parse(recheckRaw);
+              if (recheckInfo?.token === info.token && recheckInfo?.pid === info.pid) {
+                await fs.unlink(lockPath).catch(() => {});
+              }
+            } catch {
+              // Another process is recovering or lock already changed; do not steal
+            } finally {
+              if (recoverHandle) {
+                await recoverHandle.close().catch(() => {});
+                await fs.unlink(recoverLockPath).catch(() => {});
+              }
+            }
             continue;
           }
         } catch {

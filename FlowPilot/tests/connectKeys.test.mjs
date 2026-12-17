@@ -242,7 +242,7 @@ test("lock timeout throws KEYSTORE_LOCK_TIMEOUT when active lock is held", async
       "utf8"
     );
 
-    const store = createKeyStore(storePath, { lockTimeoutMs: 120, staleLockMs: 30000, pollIntervalMs: 20 });
+    const store = createKeyStore(storePath, { lockTimeoutMs: 120, pollIntervalMs: 20 });
     await assert.rejects(
       () => store.load(),
       (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
@@ -334,6 +334,65 @@ test("real multi-process child processes create keys concurrently without losing
     const files = await fs.readdir(tmpDir);
     assert.equal(files.some((f) => f.endsWith(".lock")), false);
     assert.equal(files.some((f) => f.endsWith(".tmp")), false);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("two processes competing to recover the same dead lock both succeed safely", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-race-recover-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const lockPath = `${storePath}.lock`;
+    await fs.writeFile(
+      lockPath,
+      JSON.stringify({ pid: 999999, hostname: os.hostname(), createdAt: Date.now(), token: "dead-race-token" }),
+      "utf8"
+    );
+
+    const keyStoreModuleUrl = new URL("../keyStore.mjs", import.meta.url).href;
+    const script = `
+      import { createKeyStore } from ${JSON.stringify(keyStoreModuleUrl)};
+      const store = createKeyStore(${JSON.stringify(storePath)}, { lockTimeoutMs: 2000, pollIntervalMs: 15 });
+      const client = process.argv[1];
+      await store.createKey({ name: "Race " + client, client });
+    `;
+
+    const runChild = (client) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script, client], {
+          stdio: ["ignore", "pipe", "pipe"]
+        });
+        let stderr = "";
+        child.stderr.on("data", (d) => { stderr += d.toString(); });
+        child.on("exit", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`Child exited with ${code}: ${stderr}`));
+        });
+      });
+
+    await Promise.all([runChild("antigravity"), runChild("claude")]);
+
+    const store = createKeyStore(storePath);
+    const loaded = await store.load();
+    assert.equal(loaded.length, 2);
+
+    const files = await fs.readdir(tmpDir);
+    assert.equal(files.some((f) => f.endsWith(".lock") || f.endsWith(".recover")), false);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("lock is released after an error so subsequent operations succeed", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-lock-err-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const store = createKeyStore(storePath, { lockTimeoutMs: 500, pollIntervalMs: 20 });
+
+    await assert.rejects(() => store.regenerateKey("nonexistent-id"), Error);
+    const { record } = await store.createKey({ name: "AfterError", client: "gemini" });
+    assert.equal(record.client, "gemini");
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
