@@ -6,6 +6,7 @@
 // All diagnostic logs go to stderr; stdout is reserved strictly for MCP protocol messages.
 
 import { pathToFileURL } from "node:url";
+import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
@@ -36,7 +37,7 @@ export function createFlowPilotMcpServer({
 } = {}) {
   const baseUrl = validateApiUrl(apiUrl);
 
-  const callApi = async (pathname, { requireAuth = false } = {}) => {
+  const callApi = async (pathname, { method = "GET", body = null, requireAuth = false } = {}) => {
     if (requireAuth && (!connectKey || typeof connectKey !== "string" || !connectKey.trim())) {
       return {
         isError: true,
@@ -48,14 +49,18 @@ export function createFlowPilotMcpServer({
     if (requireAuth) {
       headers.Authorization = `Bearer ${connectKey.trim()}`;
     }
+    if (body !== null) {
+      headers["Content-Type"] = "application/json";
+    }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const res = await fetch(`${baseUrl}${pathname}`, {
-        method: "GET",
+        method,
         headers,
+        body: body !== null ? JSON.stringify(body) : undefined,
         signal: controller.signal
       });
 
@@ -138,6 +143,47 @@ export function createFlowPilotMcpServer({
       annotations: { readOnlyHint: true }
     },
     async () => callApi("/flow/capabilities", { requireAuth: true })
+  );
+
+  server.registerTool(
+    "flow_generate",
+    {
+      description: "Create a validated Google Flow generation job (requires 'generate' scope and user confirmation by default).",
+      inputSchema: {
+        type: z.enum(["image", "video"]),
+        prompt: z.string().min(1),
+        model: z.string().nullable().optional(),
+        aspectRatio: z.string().nullable().optional(),
+        resolution: z.string().nullable().optional(),
+        duration: z.string().nullable().optional(),
+        outputCount: z.number().int().min(1).optional(),
+        requireConfirmation: z.boolean().optional()
+      }
+    },
+    async (args) => callApi("/flow/generate", { method: "POST", body: args, requireAuth: true })
+  );
+
+  server.registerTool(
+    "flow_generation_status",
+    {
+      description: "Retrieve the status of an existing FlowPilot generation job.",
+      inputSchema: {
+        jobId: z.string().min(1)
+      },
+      annotations: { readOnlyHint: true }
+    },
+    async ({ jobId }) => callApi(`/flow/generate/${encodeURIComponent(jobId)}`, { requireAuth: true })
+  );
+
+  server.registerTool(
+    "flow_cancel_generation",
+    {
+      description: "Cancel a pending FlowPilot generation job before submission.",
+      inputSchema: {
+        jobId: z.string().min(1)
+      }
+    },
+    async ({ jobId }) => callApi(`/flow/generate/${encodeURIComponent(jobId)}/cancel`, { method: "POST", requireAuth: true })
   );
 
   return { server, baseUrl };

@@ -46,13 +46,22 @@ test("validateApiUrl rejects external hosts and non-http protocols", () => {
   assert.throws(() => validateApiUrl("not-a-url"), /valid URL/);
 });
 
-test("MCP server lists exactly the three read-only tools", async () => {
+test("MCP server lists all expected tools with read-only annotations on inspection tools", async () => {
   await withMcpAndApi({}, async ({ client }) => {
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ["flow_capabilities", "flow_health", "flow_status"]);
+    assert.deepEqual(names, [
+      "flow_cancel_generation",
+      "flow_capabilities",
+      "flow_generate",
+      "flow_generation_status",
+      "flow_health",
+      "flow_status"
+    ]);
     for (const tool of tools) {
-      assert.equal(tool.annotations?.readOnlyHint, true);
+      if (["flow_health", "flow_status", "flow_capabilities", "flow_generation_status"].includes(tool.name)) {
+        assert.equal(tool.annotations?.readOnlyHint, true);
+      }
     }
   });
 });

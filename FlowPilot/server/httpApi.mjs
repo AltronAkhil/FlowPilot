@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createKeyStore } from "../keyStore.mjs";
 import { createBrowserBridge } from "./browserBridge.mjs";
+import { createGenerationEngine, GenerationError } from "./generationEngine.mjs";
 
 export const API_VERSION = "v1";
 export const DEFAULT_HOST = "127.0.0.1";
@@ -45,15 +46,36 @@ function isAllowedHost(hostHeader, boundPort) {
   return allowed.has(normalized);
 }
 
+async function readJsonBody(req, maxBodyBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBodyBytes) {
+      throw new GenerationError("Request body exceeds size limit.", "PAYLOAD_TOO_LARGE", 413);
+    }
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new GenerationError("Request body must be valid JSON.", "INVALID_JSON", 400);
+  }
+}
+
 export function createFlowPilotHttpApi({
   keyStore = createKeyStore(),
   flowProvider = null,
+  generationEngine = null,
   port = Number(process.env.FLOWPILOT_API_PORT || DEFAULT_PORT),
   allowedOrigins = [],
   rateLimitMax = 120,
   rateLimitWindowMs = 60_000,
   maxBodyBytes = 64 * 1024
 } = {}) {
+  const engine = generationEngine || createGenerationEngine({ flowProvider });
   const startedAt = Date.now();
   const allowedOriginSet = new Set(allowedOrigins.map((o) => String(o).toLowerCase()));
   const rateBuckets = new Map();
@@ -176,6 +198,71 @@ export function createFlowPilotHttpApi({
           }
           const caps = await flowProvider.getCapabilities();
           return sendJson(res, 200, caps);
+        }
+      }
+
+      if (url.pathname === "/flow/generate" || url.pathname.startsWith("/flow/generate/")) {
+        const authHeader = req.headers.authorization;
+        if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+          return sendError(res, 401, "UNAUTHORIZED", "Missing or invalid Authorization: Bearer header.", requestId);
+        }
+        const token = authHeader.slice("Bearer ".length).trim();
+        if (!token) {
+          return sendError(res, 401, "UNAUTHORIZED", "Missing Connect Key.", requestId);
+        }
+
+        const isStatusGet = req.method === "GET" && /^\/flow\/generate\/[^/]+$/.test(url.pathname);
+        const requiredScope = isStatusGet ? "inspect" : "generate";
+        const auth = await keyStore.verifyAndTouch(token, requiredScope);
+        if (!auth.valid) {
+          if (auth.reason === "insufficient_scope") {
+            return sendError(res, 403, "FORBIDDEN", `Connect Key lacks required "${requiredScope}" scope.`, requestId);
+          }
+          return sendError(res, 401, "UNAUTHORIZED", "Invalid, expired, or revoked Connect Key.", requestId);
+        }
+
+        try {
+          if (url.pathname === "/flow/generate") {
+            if (req.method !== "POST") {
+              return sendError(res, 405, "METHOD_NOT_ALLOWED", "Only POST is supported on /flow/generate.", requestId);
+            }
+            const body = await readJsonBody(req, maxBodyBytes);
+            const idempotencyKey = req.headers["x-idempotency-key"] || body.idempotencyKey || null;
+            const job = await engine.createJob(body, { client: auth.record.client, idempotencyKey });
+            return sendJson(res, 201, { job });
+          }
+
+          const confirmMatch = url.pathname.match(/^\/flow\/generate\/([^/]+)\/confirm$/);
+          if (confirmMatch) {
+            if (req.method !== "POST") {
+              return sendError(res, 405, "METHOD_NOT_ALLOWED", "Only POST is supported on /confirm.", requestId);
+            }
+            const job = engine.confirmJob(confirmMatch[1]);
+            return sendJson(res, 200, { job });
+          }
+
+          const cancelMatch = url.pathname.match(/^\/flow\/generate\/([^/]+)\/cancel$/);
+          if (cancelMatch) {
+            if (req.method !== "POST") {
+              return sendError(res, 405, "METHOD_NOT_ALLOWED", "Only POST is supported on /cancel.", requestId);
+            }
+            const job = engine.cancelJob(cancelMatch[1]);
+            return sendJson(res, 200, { job });
+          }
+
+          const statusMatch = url.pathname.match(/^\/flow\/generate\/([^/]+)$/);
+          if (statusMatch) {
+            if (req.method !== "GET") {
+              return sendError(res, 405, "METHOD_NOT_ALLOWED", "Only GET is supported on /flow/generate/:jobId.", requestId);
+            }
+            const job = engine.getJob(statusMatch[1]);
+            return sendJson(res, 200, { job });
+          }
+        } catch (err) {
+          if (err instanceof GenerationError) {
+            return sendError(res, err.statusCode, err.code, err.message, requestId);
+          }
+          throw err;
         }
       }
 

@@ -7,7 +7,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test tests/connectKeys.test.mjs tests/diagnostics.test.mjs tests/httpApi.test.mjs tests/mcpServer.test.mjs tests/browserBridge.test.mjs",
+    "test": "node --test tests/connectKeys.test.mjs tests/diagnostics.test.mjs tests/httpApi.test.mjs tests/mcpServer.test.mjs tests/browserBridge.test.mjs tests/generationEngine.test.mjs",
     "start:api": "node server/httpApi.mjs",
     "start:mcp": "node server/mcpServer.mjs"
   },
