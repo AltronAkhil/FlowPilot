@@ -30,8 +30,9 @@ function sanitizeErrorMessage(msg) {
 
 export function createBrowserBridge({
   bridgeToken = process.env.FLOWPILOT_BRIDGE_TOKEN || null,
-  requirePairing = false,
+  requirePairing = true,
   allowedExtensionIds = [],
+  allowUnlistedExtensionsForTesting = false,
   requestTimeoutMs = 8000,
   heartbeatTimeoutMs = 30_000,
   capabilityTtlMs = 300_000,
@@ -43,6 +44,15 @@ export function createBrowserBridge({
   );
   const allowedExtSet = new Set(allowedExtensionIds);
   const pairingCodes = new Map(); // code -> { expiresAt, used }
+
+  const cleanupExpiredPairingCodes = () => {
+    const now = Date.now();
+    for (const [code, entry] of pairingCodes.entries()) {
+      if (entry.expiresAt <= now || entry.used) {
+        pairingCodes.delete(code);
+      }
+    }
+  };
 
   let activeSocket = null;
   let bridgeState = BRIDGE_STATES.DISCONNECTED;
@@ -131,7 +141,7 @@ export function createBrowserBridge({
           ws.close(1008, "Invalid extensionId");
           return;
         }
-        if (allowedExtSet.size > 0 && !allowedExtSet.has(msg.extensionId.trim())) {
+        if (!allowUnlistedExtensionsForTesting && !allowedExtSet.has(msg.extensionId.trim())) {
           bridgeState = BRIDGE_STATES.REJECTED;
           ws.close(1008, "Unauthorized extensionId");
           return;
@@ -238,6 +248,7 @@ export function createBrowserBridge({
     },
 
     createPairingCode(ttlMs = 120_000) {
+      cleanupExpiredPairingCodes();
       const code = crypto.randomBytes(24).toString("base64url");
       const expiresAt = Date.now() + ttlMs;
       pairingCodes.set(code, { expiresAt, used: false });

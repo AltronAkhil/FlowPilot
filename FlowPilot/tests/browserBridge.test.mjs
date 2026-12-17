@@ -76,13 +76,14 @@ test("rejects untrusted Origin and invalid bridge token", async () => {
 });
 
 test("extension registers, heartbeats, and serves /flow/status and /flow/capabilities", async () => {
-  await withBridgeAndApi({}, async ({ baseUrl, wsUrl, keyStore, bridge }) => {
+  await withBridgeAndApi({ allowedExtensionIds: ["test-ext-123"] }, async ({ baseUrl, wsUrl, keyStore, bridge }) => {
     const { plaintextKey } = await keyStore.createKey({ client: "claude" });
+    const { code } = bridge.createPairingCode(60_000);
 
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(wsUrl, { headers: { Origin: "chrome-extension://test-ext-123" } });
     await new Promise((resolve) => ws.on("open", resolve));
 
-    ws.send(JSON.stringify({ type: "register", extensionId: "test-ext-123", version: "0.1.0" }));
+    ws.send(JSON.stringify({ type: "register", extensionId: "test-ext-123", version: "0.1.0", pairingCode: code }));
     const regAck = await new Promise((resolve) => {
       ws.once("message", (data) => resolve(JSON.parse(data.toString())));
     });
@@ -140,11 +141,12 @@ test("extension registers, heartbeats, and serves /flow/status and /flow/capabil
 });
 
 test("request timeout returns clean error when extension does not respond", async () => {
-  await withBridgeAndApi({ requestTimeoutMs: 100 }, async ({ baseUrl, wsUrl, keyStore }) => {
+  await withBridgeAndApi({ requestTimeoutMs: 100, allowedExtensionIds: ["timeout-ext"] }, async ({ baseUrl, wsUrl, keyStore, bridge }) => {
     const { plaintextKey } = await keyStore.createKey({ client: "antigravity" });
-    const ws = new WebSocket(wsUrl);
+    const { code } = bridge.createPairingCode(60_000);
+    const ws = new WebSocket(wsUrl, { headers: { Origin: "chrome-extension://timeout-ext" } });
     await new Promise((resolve) => ws.on("open", resolve));
-    ws.send(JSON.stringify({ type: "register", extensionId: "timeout-ext", version: "0.1.0" }));
+    ws.send(JSON.stringify({ type: "register", extensionId: "timeout-ext", version: "0.1.0", pairingCode: code }));
     await new Promise((resolve) => ws.once("message", resolve));
 
     const res = await fetch(`${baseUrl}/flow/status`, {
@@ -204,14 +206,34 @@ test("rejects oversized messages and invalid extensionId", async () => {
     assert.equal(closeCode, 1009);
   });
 
-  await withBridgeAndApi({}, async ({ wsUrl }) => {
-    const ws = new WebSocket(wsUrl);
+  await withBridgeAndApi({ allowedExtensionIds: ["valid-ext"] }, async ({ wsUrl }) => {
+    const ws = new WebSocket(wsUrl, { headers: { Origin: "chrome-extension://valid-ext" } });
     await new Promise((resolve) => ws.on("open", resolve));
 
     ws.send(JSON.stringify({ type: "register", extensionId: "" }));
     const closeCode = await new Promise((resolve) => {
       ws.once("close", (code) => resolve(code));
     });
+    assert.equal(closeCode, 1008);
+  });
+});
+
+test("default bridge fails closed without pairingCode or extension allowlist, and rejects expired pairingCode", async () => {
+  await withBridgeAndApi({}, async ({ wsUrl }) => {
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve) => ws.on("open", resolve));
+    ws.send(JSON.stringify({ type: "register", extensionId: "unlisted-ext" }));
+    const closeCode = await new Promise((resolve) => ws.once("close", (c) => resolve(c)));
+    assert.equal(closeCode, 1008);
+  });
+
+  await withBridgeAndApi({ allowedExtensionIds: ["allowed-ext"] }, async ({ wsUrl, bridge }) => {
+    const { code } = bridge.createPairingCode(10);
+    await new Promise((r) => setTimeout(r, 25));
+    const ws = new WebSocket(wsUrl, { headers: { Origin: "chrome-extension://allowed-ext" } });
+    await new Promise((resolve) => ws.on("open", resolve));
+    ws.send(JSON.stringify({ type: "register", extensionId: "allowed-ext", pairingCode: code }));
+    const closeCode = await new Promise((resolve) => ws.once("close", (c) => resolve(c)));
     assert.equal(closeCode, 1008);
   });
 });
