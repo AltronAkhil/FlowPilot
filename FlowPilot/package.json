@@ -7,7 +7,8 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "test": "node --test tests/connectKeys.test.mjs tests/diagnostics.test.mjs"
+    "test": "node --test tests/connectKeys.test.mjs tests/diagnostics.test.mjs tests/httpApi.test.mjs",
+    "start:api": "node server/httpApi.mjs"
   },
   "dependencies": {
     "proper-lockfile": "4.1.2"
