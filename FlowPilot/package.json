@@ -1,0 +1,12 @@
+{
+  "name": "flowpilot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Universal Google Flow automation controller",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/connectKeys.test.mjs"
+  }
+}

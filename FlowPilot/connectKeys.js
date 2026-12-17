@@ -49,6 +49,7 @@ export function isValidKeyRecord(record) {
   if (typeof record.id !== "string" || !record.id) return false;
   if (typeof record.name !== "string" || !record.name.trim()) return false;
   if (!SUPPORTED_CLIENTS.includes(record.client)) return false;
+  if (typeof record.keyPrefix !== "string" || !record.keyPrefix.startsWith(KEY_PREFIX)) return false;
   if (typeof record.keyHash !== "string" || !/^[0-9a-f]{64}$/i.test(record.keyHash)) return false;
   if (!Array.isArray(record.scopes) || !record.scopes.every((s) => ALL_SCOPES.includes(s))) return false;
   if (!isValidIsoUtc(record.createdAt)) return false;

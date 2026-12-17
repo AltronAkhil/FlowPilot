@@ -242,6 +242,8 @@ export function createKeyStore(
       );
     }
 
+    const seenIds = new Set();
+    const seenHashes = new Set();
     for (const item of list) {
       if (!isValidKeyRecord(item)) {
         throw new KeyStoreError(
@@ -249,6 +251,14 @@ export function createKeyStore(
           "KEYSTORE_CORRUPTED"
         );
       }
+      if (seenIds.has(item.id) || seenHashes.has(item.keyHash)) {
+        throw new KeyStoreError(
+          `Key store at "${filePath}" contains duplicate key records. Original file preserved for recovery.`,
+          "KEYSTORE_CORRUPTED"
+        );
+      }
+      seenIds.add(item.id);
+      seenHashes.add(item.keyHash);
     }
 
     return list;
@@ -263,7 +273,13 @@ export function createKeyStore(
     const payload = JSON.stringify({ version: 1, keys: records }, null, 2);
 
     try {
-      await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+      const handle = await fs.open(tmpPath, "w", 0o600);
+      try {
+        await handle.writeFile(payload, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       await fs.rename(tmpPath, filePath);
       lastAclStatus = await restrictWindowsAclBestEffort(filePath);
     } catch (err) {
@@ -311,6 +327,9 @@ export function createKeyStore(
     },
 
     revokeKey(id) {
+      if (typeof id !== "string" || !id.trim()) {
+        return Promise.reject(new TypeError("id must be a non-empty string."));
+      }
       return withLock(async () => {
         const records = await readRecordsUnsafe();
         const updated = revokeConnectKey(records, id);
@@ -320,6 +339,9 @@ export function createKeyStore(
     },
 
     regenerateKey(id) {
+      if (typeof id !== "string" || !id.trim()) {
+        return Promise.reject(new TypeError("id must be a non-empty string."));
+      }
       return withLock(async () => {
         const records = await readRecordsUnsafe();
         const { records: updated, record, plaintextKey } = await regenerateConnectKey(records, id);
