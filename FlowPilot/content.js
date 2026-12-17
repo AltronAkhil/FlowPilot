@@ -126,6 +126,7 @@
       const title = el.getAttribute("title") || "";
       const label = [ariaLabel, title, text].filter(Boolean)[0] || labelOf(el);
       const parentEl = el.parentElement;
+      const radioGroup = el.closest('[role="radiogroup"]');
 
       return {
         tag: el.tagName.toLowerCase(),
@@ -141,7 +142,8 @@
         ariaExpanded: el.getAttribute("aria-expanded") || "",
         disabled: Boolean(el.disabled || el.getAttribute("aria-disabled") === "true"),
         parentRole: parentEl?.getAttribute("role") || "",
-        parentAriaLabel: parentEl?.getAttribute("aria-label") || ""
+        parentAriaLabel: parentEl?.getAttribute("aria-label") || "",
+        radioGroupLabel: radioGroup?.getAttribute("aria-label") || ""
       };
     };
 
@@ -189,15 +191,17 @@
     ];
 
     const uniqueLabels = (items) => [...new Set(items.map((x) => x.label || x.text).filter(Boolean))];
+    const exactModeRegex = /^(image|video)$/i;
     const modeRegex = /\b(image|video|frames?|ingredients?|text to video|text to image|image to video)\b/i;
-    const modelRegex = /\b(veo|imagen|nano banana|gemini|model)\b/i;
+    const modelRegex = /\b(veo|imagen|nano banana|gemini)\b/i;
     const videoModelRegex = /\b(veo)\b/i;
     const aspectRegex = /(\b\d+:\d+\b|crop_\d+_\d+|\b(landscape|portrait|square)\b)/i;
-    const durationRegex = /(\b\d+\s*(s|sec|secs|second|seconds)\b|\bduration\b)/i;
+    const resolutionRegex = /\b(480p|720p|1080p|2k|4k)\b/i;
+    const durationRegex = /\b(\d+\s*(?:s|sec|secs|second|seconds))\b/i;
     const countRegex = /(^x[1-9]\d*$|\b[1-9]\d*\s*(outputs?|images?|videos?|results?)\b)/i;
     const confirmRegex = /\b(apply|confirm|save|done|ok)\b/i;
 
-    const availableModes = uniqueLabels(allControls.filter((x) => modeRegex.test(x.label)));
+    const availableModes = uniqueLabels(allControls.filter((x) => exactModeRegex.test(x.label.trim())));
     const availableModels = uniqueLabels(allControls.filter((x) => modelRegex.test(x.label)));
     const availableVideoModels = uniqueLabels(allControls.filter((x) => videoModelRegex.test(x.label)));
     const aspectRatios = uniqueLabels(allControls.filter((x) => aspectRegex.test(x.label)));
@@ -206,24 +210,69 @@
     const selectedSettings = allControls.filter((x) => x.selected);
     const confirmationRequired = visibleButtons.some((x) => confirmRegex.test(x.label));
 
-    // Mode detection: Image/Video tab state is primary source of truth.
-    const selectedModeTab = selectedTabs.find((x) => /\b(image|video)\b/i.test(x.label));
-    const selectedModelItem = selectedSettings.find((x) => modelRegex.test(x.label));
     const triggerText = settingsTrigger?.text || "";
+    const triggerDurationMatch = triggerText.match(/\b(\d+\s*s)\b/i);
+    if (triggerDurationMatch && !durationOptions.includes(triggerDurationMatch[1])) {
+      durationOptions.push(triggerDurationMatch[1]);
+    }
+
+    // Mode detection priority:
+    // 1. Selected Image/Video radio option
+    // 2. Selected Image/Video tab
+    // 3. Explicit settings trigger text
+    // 4. Model-name fallback
+    // 5. "unknown"
+    const selectedModeRadio = visibleRadioOptions.find(
+      (x) => x.selected && exactModeRegex.test(x.label.trim())
+    );
+    const selectedModeTab = selectedTabs.find(
+      (x) => exactModeRegex.test(x.label.trim())
+    );
+    const selectedModelItem = selectedSettings.find((x) => modelRegex.test(x.label));
 
     let currentGenerationMode = "unknown";
-    if (selectedModeTab) {
-      currentGenerationMode = /video/i.test(selectedModeTab.label) ? "video" : "image";
+    if (selectedModeRadio) {
+      currentGenerationMode = selectedModeRadio.label.trim().toLowerCase();
+    } else if (selectedModeTab) {
+      currentGenerationMode = selectedModeTab.label.trim().toLowerCase();
+    } else if (/\bvideo\b/i.test(triggerText)) {
+      currentGenerationMode = "video";
+    } else if (/\bimage\b/i.test(triggerText)) {
+      currentGenerationMode = "image";
     } else if (selectedModelItem) {
       if (/veo/i.test(selectedModelItem.label)) currentGenerationMode = "video";
       else if (/imagen|nano banana/i.test(selectedModelItem.label)) currentGenerationMode = "image";
-    } else if (/veo/i.test(triggerText)) {
-      currentGenerationMode = "video";
     }
 
+    const triggerModelMatch = triggerText.match(/(?:Nano Banana|Veo|Imagen|Gemini)[^,\n·]*/i);
     const currentModel =
       selectedModelItem?.label ||
-      (triggerText.match(/(?:Nano Banana|Veo|Imagen|Gemini)[^,\n]*/i)?.[0]?.replace(/\s+(crop_\S+|x\d+).*$/i, "").trim() || "");
+      (triggerModelMatch ? triggerModelMatch[0].replace(/\s+(crop_\S+|x\d+).*$/i, "").trim() : null);
+    const modelDiagnostic = currentModel
+      ? null
+      : "Model name not visible in current settings view; needs further inspection.";
+
+    const normalizeAspect = (val) => {
+      if (!val) return null;
+      const cropMatch = val.match(/crop_(\d+)_(\d+)/i);
+      if (cropMatch) return `${cropMatch[1]}:${cropMatch[2]}`;
+      const ratioMatch = val.match(/\b(\d+:\d+)\b/);
+      return ratioMatch ? ratioMatch[1] : val;
+    };
+
+    const selectedResolution = selectedSettings.find((x) => resolutionRegex.test(x.label))?.label.match(resolutionRegex)?.[1] ||
+      triggerText.match(resolutionRegex)?.[1] ||
+      null;
+    const selectedAspectRaw = selectedSettings.find((x) => aspectRegex.test(x.label))?.label ||
+      triggerText.match(aspectRegex)?.[0] ||
+      null;
+    const currentAspectRatio = normalizeAspect(selectedAspectRaw);
+    const currentDuration = selectedSettings.find((x) => durationRegex.test(x.label))?.label.match(durationRegex)?.[1] ||
+      triggerDurationMatch?.[1] ||
+      null;
+    const currentOutputCount = selectedSettings.find((x) => countRegex.test(x.label))?.label.match(/\b(x[1-9]\d*)\b/i)?.[1] ||
+      triggerText.match(/\b(x[1-9]\d*)\b/i)?.[1] ||
+      null;
 
     return {
       isFlow: isFlowUrl(),
@@ -234,6 +283,11 @@
       settingsTriggerParents,
       currentGenerationMode,
       currentModel,
+      modelDiagnostic,
+      currentResolution: selectedResolution,
+      currentAspectRatio,
+      currentDuration,
+      currentOutputCount,
       availableModes,
       availableModels,
       availableVideoModels,

@@ -215,6 +215,11 @@ async function inspectFlowSettings() {
       pageType: result.pageType,
       currentGenerationMode: result.currentGenerationMode,
       currentModel: result.currentModel,
+      modelDiagnostic: result.modelDiagnostic,
+      currentResolution: result.currentResolution,
+      currentAspectRatio: result.currentAspectRatio,
+      currentDuration: result.currentDuration,
+      currentOutputCount: result.currentOutputCount,
       availableModes: result.availableModes,
       availableModels: result.availableModels,
       availableVideoModels: result.availableVideoModels,
@@ -238,12 +243,16 @@ async function inspectFlowSettings() {
     const headerLines = [
       `Page type: ${result.pageType || "unknown"}`,
       `Selected mode: ${result.currentGenerationMode || "unknown"}`,
-      `Selected model: ${result.currentModel || "none"}`,
+      `Selected model: ${result.currentModel ?? "null"}`,
+      `Resolution: ${result.currentResolution ?? "null"} | Aspect: ${result.currentAspectRatio ?? "null"} | Duration: ${result.currentDuration ?? "null"} | Count: ${result.currentOutputCount ?? "null"}`,
       `Video models: ${result.availableVideoModels?.length ? result.availableVideoModels.join(", ") : "none"}`,
       `Durations: ${result.durationOptions?.length ? result.durationOptions.join(", ") : "none"}`,
       `Aspect ratios: ${result.aspectRatios?.length ? result.aspectRatios.join(", ") : "none"}`,
       `Output counts: ${result.outputCountOptions?.length ? result.outputCountOptions.join(", ") : "none"}`
     ];
+    if (result.modelDiagnostic) {
+      headerLines.push(`Model note: ${result.modelDiagnostic}`);
+    }
     if (!hasOpenSettings) {
       headerLines.push("Note: Settings menu appears closed. Open the Settings trigger manually in Flow, then click Inspect settings.");
     }
