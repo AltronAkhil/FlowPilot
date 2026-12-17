@@ -12,7 +12,7 @@ import {
   regenerateConnectKey,
   touchConnectKey
 } from "../connectKeys.js";
-import { createKeyStore } from "../keyStore.mjs";
+import { createKeyStore, KeyStoreError } from "../keyStore.mjs";
 
 test("unique key generation with least-privilege default scope", async () => {
   const a = await generateConnectKey({ name: "Antigravity", client: "antigravity" });
@@ -100,7 +100,16 @@ test("invalid clients and scopes throw validation errors", async () => {
   );
 });
 
-test("expired keys are rejected", async () => {
+test("expired keys are rejected and invalid expiresAt throws", async () => {
+  await assert.rejects(
+    () => generateConnectKey({ client: "chatgpt", expiresAt: "tomorrow" }),
+    TypeError
+  );
+  await assert.rejects(
+    () => generateConnectKey({ client: "chatgpt", expiresAt: "2026-12-31" }),
+    TypeError
+  );
+
   const past = new Date(Date.now() - 60_000).toISOString();
   const { record, plaintextKey } = await generateConnectKey({
     client: "chatgpt",
@@ -137,16 +146,44 @@ test("persistent storage survives restart and updates lastUsedAt only on success
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
-test("corrupted storage recovers gracefully", async () => {
+test("corrupted storage throws KeyStoreError and preserves original file", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-corrupt-"));
-  const storePath = path.join(tmpDir, "connect-keys.json");
-  await fs.writeFile(storePath, "{not valid json", "utf8");
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const corruptContent = "{not valid json";
+    await fs.writeFile(storePath, corruptContent, "utf8");
 
-  const store = createKeyStore(storePath);
-  const loaded = await store.load();
-  assert.deepEqual(loaded, []);
+    const store = createKeyStore(storePath);
+    await assert.rejects(
+      () => store.load(),
+      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_CORRUPTED"
+    );
+    await assert.rejects(
+      () => store.createKey({ client: "claude" }),
+      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_CORRUPTED"
+    );
 
-  await fs.rm(tmpDir, { recursive: true, force: true });
+    const preserved = await fs.readFile(storePath, "utf8");
+    assert.equal(preserved, corruptContent);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("malformed key record in storage throws KeyStoreError", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-malformed-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    await fs.writeFile(storePath, JSON.stringify({ version: 1, keys: [{ id: "bad" }] }), "utf8");
+
+    const store = createKeyStore(storePath);
+    await assert.rejects(
+      () => store.load(),
+      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_CORRUPTED"
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("concurrent key updates do not overwrite each other", async () => {

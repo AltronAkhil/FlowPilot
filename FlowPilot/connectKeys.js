@@ -78,8 +78,9 @@ export async function generateConnectKey({
     }
   }
   if (expiresAt !== null) {
-    if (typeof expiresAt !== "string" || Number.isNaN(Date.parse(expiresAt))) {
-      throw new TypeError("expiresAt must be null or a valid ISO timestamp string.");
+    const isoUtcRegex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+    if (typeof expiresAt !== "string" || !isoUtcRegex.test(expiresAt) || Number.isNaN(Date.parse(expiresAt))) {
+      throw new TypeError("expiresAt must be null or a valid ISO-8601 UTC timestamp string (e.g. 2026-12-31T23:59:59.000Z).");
     }
   }
 
