@@ -6,6 +6,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { createKeyStore } from "../keyStore.mjs";
+import { createBrowserBridge } from "./browserBridge.mjs";
 
 export const API_VERSION = "v1";
 export const DEFAULT_HOST = "127.0.0.1";
@@ -210,13 +211,17 @@ export function createFlowPilotHttpApi({
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const api = createFlowPilotHttpApi();
+  const bridge = createBrowserBridge();
+  const api = createFlowPilotHttpApi({ flowProvider: bridge });
+  bridge.attach(api.server, { path: "/bridge" });
   api.start().then(({ host, port }) => {
-    console.log(`FlowPilot Local API listening on http://${host}:${port}`);
+    console.log(`FlowPilot Local API listening on http://${host}:${port} (bridge: ws://${host}:${port}/bridge)`);
   });
 
   const shutdown = () => {
-    api.stop().then(() => process.exit(0)).catch(() => process.exit(1));
+    bridge.close().finally(() => {
+      api.stop().then(() => process.exit(0)).catch(() => process.exit(1));
+    });
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
