@@ -228,7 +228,12 @@ export function createFlowPilotHttpApi({
             }
             const body = await readJsonBody(req, maxBodyBytes);
             const idempotencyKey = req.headers["x-idempotency-key"] || body.idempotencyKey || null;
-            const job = await engine.createJob(body, { client: auth.record.client, idempotencyKey });
+            const job = await engine.createJob(body, {
+              ownerKeyId: auth.record.id,
+              client: auth.record.client,
+              clientName: auth.record.name,
+              idempotencyKey
+            });
             return sendJson(res, 201, { job });
           }
 
@@ -237,7 +242,7 @@ export function createFlowPilotHttpApi({
             if (req.method !== "POST") {
               return sendError(res, 405, "METHOD_NOT_ALLOWED", "Only POST is supported on /confirm.", requestId);
             }
-            const job = engine.confirmJob(confirmMatch[1]);
+            const job = await engine.confirmJob(confirmMatch[1], auth.record.id);
             return sendJson(res, 200, { job });
           }
 
@@ -246,7 +251,7 @@ export function createFlowPilotHttpApi({
             if (req.method !== "POST") {
               return sendError(res, 405, "METHOD_NOT_ALLOWED", "Only POST is supported on /cancel.", requestId);
             }
-            const job = engine.cancelJob(cancelMatch[1]);
+            const job = await engine.cancelJob(cancelMatch[1], auth.record.id);
             return sendJson(res, 200, { job });
           }
 
@@ -255,7 +260,7 @@ export function createFlowPilotHttpApi({
             if (req.method !== "GET") {
               return sendError(res, 405, "METHOD_NOT_ALLOWED", "Only GET is supported on /flow/generate/:jobId.", requestId);
             }
-            const job = engine.getJob(statusMatch[1]);
+            const job = engine.getJob(statusMatch[1], auth.record.id);
             return sendJson(res, 200, { job });
           }
         } catch (err) {
