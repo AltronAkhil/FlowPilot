@@ -8,6 +8,16 @@ import { WebSocketServer } from "ws";
 const ALLOWED_ACTIONS = new Set(["FLOW_STATUS", "FLOW_CAPABILITIES"]);
 const REQUEST_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
 
+export const BRIDGE_STATES = Object.freeze({
+  DISCONNECTED: "disconnected",
+  CONNECTING: "connecting",
+  AWAITING_REGISTRATION: "awaiting_registration",
+  AUTHENTICATED: "authenticated",
+  CONNECTED: "connected",
+  REJECTED: "rejected",
+  CLOSED: "closed"
+});
+
 function sanitizeErrorMessage(msg) {
   const text = String(msg || "Unknown bridge error.");
   return text
@@ -23,13 +33,15 @@ export function createBrowserBridge({
   allowedExtensionIds = [],
   requestTimeoutMs = 8000,
   heartbeatTimeoutMs = 30_000,
-  maxMessageBytes = 1024 * 1024
+  maxMessageBytes = 1024 * 1024,
+  maxConcurrentRequests = 16
 } = {}) {
   const allowedOriginSet = new Set(
     allowedExtensionIds.map((id) => `chrome-extension://${id}`.toLowerCase())
   );
 
   let activeSocket = null;
+  let bridgeState = BRIDGE_STATES.DISCONNECTED;
   let extensionId = null;
   let connectedAt = null;
   let lastHeartbeatAt = null;
@@ -47,12 +59,13 @@ export function createBrowserBridge({
     }
   };
 
-  const clearConnection = () => {
+  const clearConnection = (nextState = BRIDGE_STATES.DISCONNECTED) => {
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
     activeSocket = null;
+    bridgeState = nextState;
     extensionId = null;
     connectedAt = null;
     rejectAllPending("Extension disconnected from local bridge.");
@@ -61,11 +74,13 @@ export function createBrowserBridge({
   wss.on("connection", (ws, req) => {
     if (activeSocket && activeSocket !== ws) {
       activeSocket.close(1000, "Replaced by new extension connection");
-      clearConnection();
+      clearConnection(BRIDGE_STATES.DISCONNECTED);
     }
 
     let authenticated = !bridgeToken || req?.headers?.["x-flowpilot-bridge-token"] === bridgeToken;
+    let registered = false;
     activeSocket = ws;
+    bridgeState = BRIDGE_STATES.AWAITING_REGISTRATION;
     connectedAt = new Date().toISOString();
     lastHeartbeatAt = Date.now();
 
@@ -90,18 +105,26 @@ export function createBrowserBridge({
       if (!msg || typeof msg !== "object") return;
 
       if (msg.type === "register") {
+        if (registered) {
+          ws.close(1008, "Duplicate registration");
+          return;
+        }
         if (bridgeToken && !authenticated) {
           if (msg.bridgeToken === bridgeToken) {
             authenticated = true;
           } else {
+            bridgeState = BRIDGE_STATES.REJECTED;
             ws.close(1008, "Unauthorized bridge credential");
             return;
           }
         }
         if (typeof msg.extensionId !== "string" || !msg.extensionId.trim() || msg.extensionId.length > 64) {
+          bridgeState = BRIDGE_STATES.REJECTED;
           ws.close(1008, "Invalid extensionId");
           return;
         }
+        registered = true;
+        bridgeState = BRIDGE_STATES.CONNECTED;
         extensionId = msg.extensionId.trim();
         lastHeartbeatAt = Date.now();
         ws.send(JSON.stringify({ type: "registered", connectedAt }));
@@ -149,6 +172,9 @@ export function createBrowserBridge({
     }
     if (!activeSocket || activeSocket.readyState !== 1) {
       return Promise.reject(new Error("Chrome extension is not connected to the local bridge."));
+    }
+    if (pendingRequests.size >= maxConcurrentRequests) {
+      return Promise.reject(new Error("Too many concurrent bridge requests."));
     }
 
     const requestId = crypto.randomUUID();
@@ -200,6 +226,14 @@ export function createBrowserBridge({
 
     isConnected: () => Boolean(activeSocket && activeSocket.readyState === 1),
     getExtensionId: () => extensionId,
+    getBridgeState: () => ({
+      state: bridgeState,
+      browserIntegrationAvailable: Boolean(activeSocket && activeSocket.readyState === 1 && bridgeState === BRIDGE_STATES.CONNECTED),
+      extensionId,
+      connectedAt,
+      lastHeartbeatAt: lastHeartbeatAt ? new Date(lastHeartbeatAt).toISOString() : null,
+      lastInspectionAt
+    }),
 
     async getStatus() {
       if (!activeSocket || activeSocket.readyState !== 1) {
