@@ -113,22 +113,32 @@ async function handleBridgeRequest(action) {
 let bridgeSocket = null;
 let bridgeHeartbeatTimer = null;
 let bridgeReconnectTimer = null;
+let reconnectAttempt = 0;
 
-function connectBridge() {
+const ALLOWED_BRIDGE_ACTIONS = new Set(["FLOW_STATUS", "FLOW_CAPABILITIES"]);
+const REQUEST_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
+
+async function connectBridge() {
   if (bridgeSocket && (bridgeSocket.readyState === WebSocket.OPEN || bridgeSocket.readyState === WebSocket.CONNECTING)) {
     return;
   }
 
   try {
+    const stored = await chrome.storage.local.get("bridgeToken").catch(() => ({}));
+    const bridgeToken = typeof stored?.bridgeToken === "string" ? stored.bridgeToken : undefined;
+
     const ws = new WebSocket(BRIDGE_URL);
     bridgeSocket = ws;
 
     ws.addEventListener("open", () => {
-      ws.send(JSON.stringify({
+      reconnectAttempt = 0;
+      const regPayload = {
         type: "register",
         extensionId: chrome.runtime.id,
         version: chrome.runtime.getManifest().version
-      }));
+      };
+      if (bridgeToken) regPayload.bridgeToken = bridgeToken;
+      ws.send(JSON.stringify(regPayload));
 
       if (bridgeHeartbeatTimer) clearInterval(bridgeHeartbeatTimer);
       bridgeHeartbeatTimer = setInterval(() => {
@@ -145,17 +155,36 @@ function connectBridge() {
       } catch {
         return;
       }
-      if (msg?.type === "request" && typeof msg.requestId === "string") {
+      if (
+        msg?.type === "request" &&
+        typeof msg.requestId === "string" &&
+        REQUEST_ID_REGEX.test(msg.requestId)
+      ) {
+        if (!ALLOWED_BRIDGE_ACTIONS.has(msg.action)) {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: "response",
+              requestId: msg.requestId,
+              ok: false,
+              error: `Unsupported bridge action: ${String(msg.action)}`
+            }));
+          }
+          return;
+        }
         try {
           const data = await handleBridgeRequest(msg.action);
-          ws.send(JSON.stringify({ type: "response", requestId: msg.requestId, ok: true, data }));
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "response", requestId: msg.requestId, ok: true, data }));
+          }
         } catch (err) {
-          ws.send(JSON.stringify({
-            type: "response",
-            requestId: msg.requestId,
-            ok: false,
-            error: err?.message || "Bridge request failed."
-          }));
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: "response",
+              requestId: msg.requestId,
+              ok: false,
+              error: err?.message || "Bridge request failed."
+            }));
+          }
         }
       }
     });
@@ -167,10 +196,13 @@ function connectBridge() {
       }
       if (bridgeSocket === ws) bridgeSocket = null;
       if (!bridgeReconnectTimer) {
+        const baseDelay = Math.min(30_000, 2000 * (2 ** reconnectAttempt));
+        const jitter = Math.floor(Math.random() * 1000);
+        reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
         bridgeReconnectTimer = setTimeout(() => {
           bridgeReconnectTimer = null;
           connectBridge();
-        }, 5000);
+        }, baseDelay + jitter);
       }
     };
 
@@ -180,5 +212,9 @@ function connectBridge() {
     // Retry on next wake/timer
   }
 }
+
+chrome.runtime.onStartup.addListener(() => {
+  connectBridge();
+});
 
 connectBridge();

@@ -156,3 +156,27 @@ test("request timeout returns clean error when extension does not respond", asyn
     ws.close();
   });
 });
+
+test("rejects oversized messages and invalid extensionId", async () => {
+  await withBridgeAndApi({ maxMessageBytes: 64 }, async ({ wsUrl }) => {
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve) => ws.on("open", resolve));
+
+    ws.send(JSON.stringify({ type: "register", extensionId: "valid-ext", padding: "x".repeat(120) }));
+    const closeCode = await new Promise((resolve) => {
+      ws.once("close", (code) => resolve(code));
+    });
+    assert.equal(closeCode, 1009);
+  });
+
+  await withBridgeAndApi({}, async ({ wsUrl }) => {
+    const ws = new WebSocket(wsUrl);
+    await new Promise((resolve) => ws.on("open", resolve));
+
+    ws.send(JSON.stringify({ type: "register", extensionId: "" }));
+    const closeCode = await new Promise((resolve) => {
+      ws.once("close", (code) => resolve(code));
+    });
+    assert.equal(closeCode, 1008);
+  });
+});

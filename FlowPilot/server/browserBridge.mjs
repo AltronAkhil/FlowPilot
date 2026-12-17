@@ -5,11 +5,25 @@
 import crypto from "node:crypto";
 import { WebSocketServer } from "ws";
 
+const ALLOWED_ACTIONS = new Set(["FLOW_STATUS", "FLOW_CAPABILITIES"]);
+const REQUEST_ID_REGEX = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function sanitizeErrorMessage(msg) {
+  const text = String(msg || "Unknown bridge error.");
+  return text
+    .replace(/[A-Za-z]:\\[^\s]+/g, "[path]")
+    .replace(/\/[^\s]+\.(?:mjs|js|ts|json)/g, "[path]")
+    .replace(/fp_live_[A-Za-z0-9_-]+/g, "[redacted-key]")
+    .split("\n")[0]
+    .slice(0, 240);
+}
+
 export function createBrowserBridge({
   bridgeToken = process.env.FLOWPILOT_BRIDGE_TOKEN || null,
   allowedExtensionIds = [],
   requestTimeoutMs = 8000,
-  heartbeatTimeoutMs = 30_000
+  heartbeatTimeoutMs = 30_000,
+  maxMessageBytes = 1024 * 1024
 } = {}) {
   const allowedOriginSet = new Set(
     allowedExtensionIds.map((id) => `chrome-extension://${id}`.toLowerCase())
@@ -44,12 +58,13 @@ export function createBrowserBridge({
     rejectAllPending("Extension disconnected from local bridge.");
   };
 
-  wss.on("connection", (ws) => {
+  wss.on("connection", (ws, req) => {
     if (activeSocket && activeSocket !== ws) {
       activeSocket.close(1000, "Replaced by new extension connection");
       clearConnection();
     }
 
+    let authenticated = !bridgeToken || req?.headers?.["x-flowpilot-bridge-token"] === bridgeToken;
     activeSocket = ws;
     connectedAt = new Date().toISOString();
     lastHeartbeatAt = Date.now();
@@ -61,6 +76,11 @@ export function createBrowserBridge({
     }, Math.min(heartbeatTimeoutMs, 10_000));
 
     ws.on("message", (raw) => {
+      if (Buffer.byteLength(raw) > maxMessageBytes) {
+        ws.close(1009, "Message too large");
+        return;
+      }
+
       let msg;
       try {
         msg = JSON.parse(raw.toString("utf8"));
@@ -70,9 +90,26 @@ export function createBrowserBridge({
       if (!msg || typeof msg !== "object") return;
 
       if (msg.type === "register") {
-        extensionId = typeof msg.extensionId === "string" ? msg.extensionId : "unknown";
+        if (bridgeToken && !authenticated) {
+          if (msg.bridgeToken === bridgeToken) {
+            authenticated = true;
+          } else {
+            ws.close(1008, "Unauthorized bridge credential");
+            return;
+          }
+        }
+        if (typeof msg.extensionId !== "string" || !msg.extensionId.trim() || msg.extensionId.length > 64) {
+          ws.close(1008, "Invalid extensionId");
+          return;
+        }
+        extensionId = msg.extensionId.trim();
         lastHeartbeatAt = Date.now();
         ws.send(JSON.stringify({ type: "registered", connectedAt }));
+        return;
+      }
+
+      if (!authenticated) {
+        ws.close(1008, "Unauthorized");
         return;
       }
 
@@ -82,7 +119,8 @@ export function createBrowserBridge({
         return;
       }
 
-      if (msg.type === "response" && typeof msg.requestId === "string") {
+      if (msg.type === "response" && typeof msg.requestId === "string" && REQUEST_ID_REGEX.test(msg.requestId)) {
+        if (typeof msg.ok !== "boolean") return;
         const entry = pendingRequests.get(msg.requestId);
         if (!entry) return;
         clearTimeout(entry.timer);
@@ -91,7 +129,7 @@ export function createBrowserBridge({
           lastInspectionAt = new Date().toISOString();
           entry.resolve(msg.data);
         } else {
-          entry.reject(new Error(msg.error || "Extension request failed."));
+          entry.reject(new Error(sanitizeErrorMessage(msg.error || "Extension request failed.")));
         }
       }
     });
@@ -106,11 +144,17 @@ export function createBrowserBridge({
   });
 
   const sendRequest = (action) => {
+    if (!ALLOWED_ACTIONS.has(action)) {
+      return Promise.reject(new Error(`Unsupported bridge action "${action}".`));
+    }
     if (!activeSocket || activeSocket.readyState !== 1) {
       return Promise.reject(new Error("Chrome extension is not connected to the local bridge."));
     }
 
     const requestId = crypto.randomUUID();
+    if (pendingRequests.has(requestId)) {
+      return Promise.reject(new Error("Duplicate requestId."));
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingRequests.delete(requestId);
