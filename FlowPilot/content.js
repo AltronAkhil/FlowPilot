@@ -384,39 +384,7 @@
   const notifyUrlChange = () => {
     if (location.href === lastUrl) return;
     lastUrl = location.href;
-    const inspectModelDropdown = () => {
-    const settings = inspectSettings();
-    const modelCandidates = [
-      ...settings.visibleListboxOptions,
-      ...settings.visibleMenuItems,
-      ...settings.visibleRadioOptions,
-      ...settings.visibleButtons
-    ].filter((x) => /\b(veo|imagen|nano banana|gemini|fast|quality|standard|pro|ultra)\b/i.test(x.label));
-
-    const seenLabels = new Set();
-    const visibleModelOptions = [];
-    for (const item of modelCandidates) {
-      if (seenLabels.has(item.label)) continue;
-      seenLabels.add(item.label);
-      visibleModelOptions.push(item);
-    }
-
-    const selectedModel = visibleModelOptions.find((x) => x.selected)?.label || settings.currentModel || null;
-
-    return {
-      isFlow: settings.isFlow,
-      pageType: settings.pageType,
-      url: settings.url,
-      inspectedAt: new Date().toISOString(),
-      currentGenerationMode: settings.currentGenerationMode,
-      currentModel: selectedModel,
-      availableModels: visibleModelOptions.map((x) => x.label),
-      visibleModelOptions,
-      visibleDialogsAndPopovers: settings.visibleDialogsAndPopovers
-    };
-  };
-
-  chrome.runtime.sendMessage({
+    chrome.runtime.sendMessage({
       type: "FLOW_PAGE_STATUS",
       detected: isFlowUrl(),
       pageType: getPageType(),

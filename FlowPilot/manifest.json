@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "FlowPilot",
   "version": "0.1.0",
-  "description": "A personal workspace for organizing Google Flow video-generation projects and scene queues.",
+  "description": "Universal Google Flow automation controller for organizing image and video generation projects, scenes, and AI-assisted workflows.",
   "minimum_chrome_version": "116",
   "permissions": [
     "storage",
