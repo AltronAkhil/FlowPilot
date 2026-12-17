@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   KEY_PREFIX,
   DEFAULT_SCOPES,
@@ -250,20 +252,88 @@ test("lock timeout throws KEYSTORE_LOCK_TIMEOUT when active lock is held", async
   }
 });
 
-test("stale lock recovery cleans up expired lock and succeeds", async () => {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-stale-lock-"));
+test("old lock held by a live process is NOT stolen", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-live-old-lock-"));
   try {
     const storePath = path.join(tmpDir, "connect-keys.json");
     const lockPath = `${storePath}.lock`;
     await fs.writeFile(
       lockPath,
-      JSON.stringify({ pid: process.pid, createdAt: Date.now() - 60000, token: "stale-token" }),
+      JSON.stringify({ pid: process.pid, hostname: os.hostname(), createdAt: Date.now() - 60000, token: "live-old-token" }),
       "utf8"
     );
 
-    const store = createKeyStore(storePath, { lockTimeoutMs: 1000, staleLockMs: 1000, pollIntervalMs: 20 });
+    const store = createKeyStore(storePath, { lockTimeoutMs: 120, pollIntervalMs: 20 });
+    await assert.rejects(
+      () => store.createKey({ name: "ShouldTimeout", client: "ollama" }),
+      (err) => err instanceof KeyStoreError && err.code === "KEYSTORE_LOCK_TIMEOUT"
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("dead-process lock is recovered safely", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-dead-lock-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const lockPath = `${storePath}.lock`;
+    await fs.writeFile(
+      lockPath,
+      JSON.stringify({ pid: 999999, hostname: os.hostname(), createdAt: Date.now(), token: "dead-token" }),
+      "utf8"
+    );
+
+    const store = createKeyStore(storePath, { lockTimeoutMs: 1000, pollIntervalMs: 20 });
     const { record } = await store.createKey({ name: "Recovered", client: "ollama" });
     assert.equal(record.client, "ollama");
+    const acl = store.getLastAclStatus();
+    assert.equal(typeof acl.applied, "boolean");
+    assert.equal(typeof acl.reason, "string");
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("real multi-process child processes create keys concurrently without losing records", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "flowpilot-multiprocess-"));
+  try {
+    const storePath = path.join(tmpDir, "connect-keys.json");
+    const keyStoreModuleUrl = new URL("../keyStore.mjs", import.meta.url).href;
+    const script = `
+      import { createKeyStore } from ${JSON.stringify(keyStoreModuleUrl)};
+      const store = createKeyStore(${JSON.stringify(storePath)});
+      const client = process.argv[1];
+      await store.createKey({ name: "Proc " + client, client });
+    `;
+
+    const runChild = (client) =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ["--input-type=module", "-e", script, client], {
+          stdio: ["ignore", "pipe", "pipe"]
+        });
+        let stderr = "";
+        child.stderr.on("data", (d) => { stderr += d.toString(); });
+        child.on("exit", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`Child exited with ${code}: ${stderr}`));
+        });
+      });
+
+    await Promise.all([
+      runChild("antigravity"),
+      runChild("claude"),
+      runChild("chatgpt"),
+      runChild("gemini")
+    ]);
+
+    const store = createKeyStore(storePath);
+    const loaded = await store.load();
+    assert.equal(loaded.length, 4);
+
+    const files = await fs.readdir(tmpDir);
+    assert.equal(files.some((f) => f.endsWith(".lock")), false);
+    assert.equal(files.some((f) => f.endsWith(".tmp")), false);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

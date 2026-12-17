@@ -48,9 +48,13 @@ function isProcessAlive(pid) {
 }
 
 async function restrictWindowsAclBestEffort(targetPath) {
-  if (process.platform !== "win32") return false;
+  if (process.platform !== "win32") {
+    return { applied: false, reason: "non_windows_platform" };
+  }
   const username = process.env.USERNAME;
-  if (!username) return false;
+  if (!username) {
+    return { applied: false, reason: "missing_username" };
+  }
   try {
     await execFileAsync("icacls", [
       targetPath,
@@ -58,9 +62,9 @@ async function restrictWindowsAclBestEffort(targetPath) {
       "/grant:r",
       `${username}:(F)`
     ]);
-    return true;
-  } catch {
-    return false;
+    return { applied: true, reason: "ok" };
+  } catch (err) {
+    return { applied: false, reason: err?.code || "icacls_failed" };
   }
 }
 
@@ -83,7 +87,12 @@ export function createKeyStore(
         const handle = await fs.open(lockPath, "wx", 0o600);
         try {
           await handle.writeFile(
-            JSON.stringify({ pid: process.pid, createdAt: Date.now(), token }),
+            JSON.stringify({
+              pid: process.pid,
+              hostname: os.hostname(),
+              createdAt: Date.now(),
+              token
+            }),
             "utf8"
           );
         } finally {
@@ -93,18 +102,19 @@ export function createKeyStore(
       } catch (err) {
         if (err?.code !== "EEXIST") throw err;
 
-        // Check if existing lock is stale
+        // Only recover a lock if its owning local process is confirmed dead.
+        // Never steal a lock merely because it is old or mid-write.
         try {
           const raw = await fs.readFile(lockPath, "utf8");
           const info = JSON.parse(raw);
-          const age = Date.now() - Number(info?.createdAt || 0);
-          const dead = info?.pid && !isProcessAlive(info.pid);
-          if (age > staleLockMs || dead) {
+          const sameHost = !info?.hostname || info.hostname === os.hostname();
+          const hasValidPid = Number.isInteger(info?.pid) && info.pid > 0;
+          if (sameHost && hasValidPid && !isProcessAlive(info.pid)) {
             await fs.unlink(lockPath).catch(() => {});
             continue;
           }
         } catch {
-          // Lock file may be mid-write or unreadable; wait and retry
+          // Lock file may be mid-write or unreadable; do not steal, wait and retry
         }
 
         if (Date.now() >= deadline) {
@@ -122,7 +132,7 @@ export function createKeyStore(
     try {
       const raw = await fs.readFile(lockPath, "utf8");
       const info = JSON.parse(raw);
-      if (info?.token === token) {
+      if (info?.token === token && info?.pid === process.pid) {
         await fs.unlink(lockPath).catch(() => {});
       }
     } catch {
@@ -190,6 +200,8 @@ export function createKeyStore(
     return list;
   };
 
+  let lastAclStatus = { applied: false, reason: "not_written_yet" };
+
   const writeRecordsUnsafe = async (records) => {
     const dir = path.dirname(filePath);
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
@@ -199,7 +211,7 @@ export function createKeyStore(
     try {
       await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
       await fs.rename(tmpPath, filePath);
-      await restrictWindowsAclBestEffort(filePath);
+      lastAclStatus = await restrictWindowsAclBestEffort(filePath);
     } catch (err) {
       await fs.unlink(tmpPath).catch(() => {});
       if (err?.code === "EACCES" || err?.code === "EPERM") {
@@ -215,6 +227,7 @@ export function createKeyStore(
 
   return {
     filePath,
+    getLastAclStatus: () => ({ ...lastAclStatus }),
 
     load() {
       return withLock(() => readRecordsUnsafe());
