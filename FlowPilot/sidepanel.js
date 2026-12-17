@@ -189,6 +189,50 @@ async function inspectFlowPage() {
   }
 }
 
+async function inspectFlowSettings() {
+  $("diagnosticOutput").textContent = "Inspecting open settings menu…";
+  $("inspectSettingsBtn").disabled = true;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    const tabUrl = tab?.url || "";
+    const isFlowUrl =
+      tabUrl.startsWith("https://flow.google.com/") ||
+      tabUrl.startsWith("https://labs.google/fx/tools/flow");
+    if (!tab?.id || !isFlowUrl) {
+      throw new Error("Open a Google Flow project in the active tab, then inspect again.");
+    }
+    const result = await chrome.tabs.sendMessage(tab.id, { type: "FLOWPILOT_INSPECT_SETTINGS" });
+    if (!result?.isFlow) throw new Error("The active page was not recognized as Google Flow.");
+    const summary = {
+      pageType: result.pageType,
+      currentGenerationMode: result.currentGenerationMode,
+      currentModel: result.currentModel,
+      availableModes: result.availableModes,
+      availableModels: result.availableModels,
+      aspectRatios: result.aspectRatios,
+      durationOptions: result.durationOptions,
+      outputCountOptions: result.outputCountOptions,
+      selectedSettings: result.selectedSettings,
+      visibleMenuItems: result.visibleMenuItems,
+      settingsTrigger: result.settingsTrigger,
+      settingsTriggerParents: result.settingsTriggerParents,
+      confirmationRequired: result.confirmationRequired
+    };
+    lastDiagnostics = JSON.stringify(summary, null, 2);
+    $("diagnosticOutput").textContent =
+      `Mode: ${result.currentGenerationMode || "unknown"} | Model: ${result.currentModel || "unknown"} | Visible items: ${result.visibleMenuItems.length}\n\n` +
+      lastDiagnostics;
+    $("copyDiagnosticsBtn").disabled = false;
+    toast("Flow settings inspection complete");
+  } catch (error) {
+    $("diagnosticOutput").textContent = error.message || String(error);
+    $("copyDiagnosticsBtn").disabled = true;
+    toast("Could not inspect Flow settings");
+  } finally {
+    $("inspectSettingsBtn").disabled = false;
+  }
+}
+
 function bindEvents() {
   document.querySelectorAll(".tab").forEach(tab => tab.addEventListener("click", () => {
     document.querySelectorAll(".tab,.panel").forEach(el => el.classList.remove("active"));
@@ -218,6 +262,7 @@ function bindEvents() {
   });
   $("saveSettingsBtn").addEventListener("click", saveSettings);
   $("inspectFlowBtn").addEventListener("click", inspectFlowPage);
+  $("inspectSettingsBtn").addEventListener("click", inspectFlowSettings);
   $("copyDiagnosticsBtn").addEventListener("click", async () => {
     if (!lastDiagnostics) return;
     await navigator.clipboard.writeText(lastDiagnostics);

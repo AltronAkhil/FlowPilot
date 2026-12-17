@@ -54,8 +54,11 @@
           <button class="button primary full" id="prepareBtn">Prepare workflow <span>→</span></button>
           <div class="diagnostic-box">
             <div class="diagnostic-head">
-              <div><strong>Flow page inspection</strong><p>Identify the live prompt field and generation controls.</p></div>
-              <button class="button subtle" id="inspectFlowBtn">Inspect page</button>
+              <div><strong>Flow page inspection</strong><p>Open the settings menu manually, then inspect page or settings.</p></div>
+              <div class="diagnostic-actions">
+                <button class="button subtle" id="inspectFlowBtn">Inspect page</button>
+                <button class="button subtle" id="inspectSettingsBtn">Inspect settings</button>
+              </div>
             </div>
             <pre id="diagnosticOutput" class="diagnostic-output">No inspection run yet.</pre>
             <button class="text-button" id="copyDiagnosticsBtn" disabled>Copy diagnostics</button>
